@@ -19,13 +19,9 @@
       открытия — это и автоматизирует скрипт. Для строк со статусом
       "done" P не трогается — там уже финальное значение сделки.
 
-Переиспользует funding_report.fetch_all_time_open_positions() — ТУ ЖЕ
-функцию, что уже считает "funding с момента открытия текущей позиции" для
-команды /positions в Telegram-боте (там же и разница в точности между
-биржами: Bybit — по точному createdTime, Aster/Lighter/Gate — по
-непрерывности начислений funding). Если бы этот скрипт запрашивал funding
-как-то иначе — легко было бы разойтись в цифрах с ботом (см. CLAUDE.md и
-хендофф про риск "двух мест, считающих одну и ту же метрику").
+Для Gate берёт накопленный funding текущего шорта из поля pnl_fund
+ответа /positions. Граница позиции по пробелам в истории начислений
+может отбросить часть funding даже у непрерывно открытого шорта.
 
 Сопоставление строки таблицы ↔ открытой позиции на бирже — по (биржа,
 базовый актив), а не по свободному тексту из B напрямую: текст в B — это
@@ -66,7 +62,7 @@ KUCOIN_* из funding_report.load_secrets() — они тоже нужны, ск
                                   цикле (см. sheet_sync_loop), по
                                   умолчанию 60
 
-Расчёт суммарного funding для КАЖДОЙ сматченной позиции идёт через
+Для бирж без готовой суммы funding по позиции расчёт идёт через
 calculator.fetch_funding_history()/calculator.sum_by_asset() — ровно те же
 функции, что вызывает веб-калькулятор (app.py:/api/calculate) для поля
 "funding_income_total", когда там выбрана конкретная монета. Это
@@ -86,13 +82,14 @@ calculator.py) — подбирает НАЧАЛО периода для fetch_f
   (fetch_bybit_open_symbols); без этого пришлось
   бы гонять недельные окна вглубь всех 180 дней просто чтобы тут же
   обрезать почти всё обратно внутри fetch_funding_history.
-- Aster/Lighter/Gate точного времени не дают — берётся тот же
+- Для Aster/Lighter берётся тот же
   OPEN_POSITIONS_LOOKBACK_DAYS-lookback (180 дней), что уже используют и
   бот, и калькулятор в аналогичной ситуации — это не отдельное решение, а
   переиспользование той же константы.
 """
 
 import json
+import math
 import os
 import re
 import time
@@ -105,7 +102,8 @@ from funding_report import (
     OPEN_POSITIONS_LOOKBACK_DAYS,
     fetch_aster_open_symbols,
     fetch_bybit_open_symbols,
-    fetch_gate_open_symbols,
+    _cached_raw_positions,
+    _gate_positions_raw,
     fetch_kucoin_open_symbols,
     fetch_lighter_open_symbols,
     fetch_dydx_open_symbols,
@@ -122,8 +120,8 @@ from funding_report import (
 # отдавала только приближённое — была в _CONTINUOUS_EXCHANGES ниже.
 _EXACT_TIME_EXCHANGES = ("bybit", "kucoin", "dydx", "htx")
 # Биржи без точного времени — старт периода берётся по OPEN_POSITIONS_LOOKBACK_DAYS.
-_CONTINUOUS_EXCHANGES = ("aster", "lighter", "gate")
-SUPPORTED_EXCHANGES = _EXACT_TIME_EXCHANGES + _CONTINUOUS_EXCHANGES
+_CONTINUOUS_EXCHANGES = ("aster", "lighter")
+SUPPORTED_EXCHANGES = _EXACT_TIME_EXCHANGES + _CONTINUOUS_EXCHANGES + ("gate",)
 
 # Данные начинаются с этой строки (см. структуру таблицы: строки 1-7 —
 # инструкции/заголовки/шапка). Верхняя граница диапазона не задаётся —
@@ -198,7 +196,8 @@ def _with_sheets_retry(fn, *args, **kwargs):
 def build_open_symbol_index(secrets: dict) -> dict:
     """
     {exchange: {symbol: open_time_ms}} для Bybit (точное время),
-    {exchange: {symbol: None}} для Aster/Lighter/Gate (точного времени нет).
+    {exchange: {symbol: None}} для Aster/Lighter (точного времени нет).
+    Для Gate значением служит позиционный pnl_fund, а ключами — только шорты.
     Единая форма (всегда dict symbol->значение) — чтобы дальше по коду не
     ветвиться на dict/set. Биржи без настроенных секретов просто
     отсутствуют в результате (как и everywhere else в проекте).
@@ -229,8 +228,15 @@ def build_open_symbol_index(secrets: dict) -> dict:
 
     if "gate_api_key" in secrets:
         try:
-            symbols = fetch_gate_open_symbols(secrets["gate_api_key"], secrets["gate_api_secret"])
-            index["gate"] = {s: None for s in symbols}
+            positions = _cached_raw_positions("gate:usdt", lambda: _gate_positions_raw(
+                secrets["gate_api_key"], secrets["gate_api_secret"],
+            ))
+            index["gate"] = {
+                position["contract"]: position.get("pnl_fund")
+                for position in positions
+                if float(position.get("size", 0) or 0) < 0
+                and position.get("mode") != "dual_long"
+            }
         except Exception as e:
             print(f"[sheets_sync/gate] Не удалось получить открытые позиции: {e}", flush=True)
 
@@ -351,8 +357,15 @@ def sync_once(secrets: dict) -> None:
             continue
 
         try:
-            open_time_ms = open_symbol_index[exchange_raw][symbol]
-            value = compute_funding_total(secrets, exchange_raw, symbol, open_time_ms)
+            position_data = open_symbol_index[exchange_raw][symbol]
+            if exchange_raw == "gate":
+                if position_data in (None, ""):
+                    raise ValueError("Gate не вернула pnl_fund открытого шорта")
+                value = float(position_data)
+                if not math.isfinite(value):
+                    raise ValueError("Gate вернула некорректное значение pnl_fund")
+            else:
+                value = compute_funding_total(secrets, exchange_raw, symbol, position_data)
         except Exception as e:
             skipped.append((row_number, coin, exchange_raw, f"ошибка расчёта funding: {e}"))
             continue
