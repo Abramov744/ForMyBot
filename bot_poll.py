@@ -55,6 +55,7 @@ from funding_report import (
 )
 import kucoin_symbol_history
 import apr_history
+from close_spread import build_close_spread_report
 from funding_alerts import build_predicted_rates_report
 from funding_chart import (
     build_positions_apr_chart,
@@ -81,6 +82,7 @@ BUTTON_CALENDAR = "📅 Календарь"
 BUTTON_POSITIONS = "📈 Открытые позиции"
 BUTTON_RATES = "🔮 Ставка финансирования"
 BUTTON_BALANCE = "💰 Баланс"
+BUTTON_CLOSE = "Закрытие позиций"
 
 MONTH_NAMES_RU = {
     1: "Январь", 2: "Февраль", 3: "Март", 4: "Апрель",
@@ -104,6 +106,7 @@ def build_main_menu_keyboard() -> dict:
             [{"text": BUTTON_POSITIONS}],
             [{"text": BUTTON_RATES}],
             [{"text": BUTTON_BALANCE}],
+            [{"text": BUTTON_CLOSE}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -579,7 +582,7 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
         send_message(
             token, chat_id,
             "Готов присылать отчёты по funding fee.\n"
-            "Кнопки внизу — под рукой, либо команды /report, /calendar, /positions, /rates, /balance текстом.",
+            "Кнопки внизу — под рукой, либо команды /report, /calendar, /positions, /rates, /balance, /close текстом.",
             reply_markup=build_main_menu_keyboard(),
         )
         return
@@ -596,6 +599,23 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
         text = "/rates"
     elif text == BUTTON_BALANCE:
         text = "/balance"
+
+    if text == BUTTON_CLOSE or re.fullmatch(r"/close(?:@\w+)?", text, re.IGNORECASE):
+        send_message(token, chat_id, "Проверяю стаканы открытых позиций…")
+        try:
+            lines = build_close_spread_report(secrets)
+        except Exception as error:
+            print(f"[close_spread] Ошибка отчёта ({type(error).__name__})", flush=True)
+            send_message(token, chat_id, "Не удалось прочитать таблицу позиций. Проверьте подключение Google Sheets.")
+            return
+        chunk = "Спред закрытия по средневзвешенным ценам, без комиссий. Сумма = выручка за спот − стоимость выкупа шорта. USDT, USDC и USD считаются 1:1."
+        for line in lines or ["Открытых пар не найдено."]:
+            if len(chunk) + len(line) > 3800:
+                send_message(token, chat_id, chunk)
+                chunk = ""
+            chunk = f"{chunk}\n\n{line}" if chunk else line
+        send_message(token, chat_id, chunk)
+        return
 
     if CALENDAR_RE.match(text):
         now_msk = datetime.now(MSK)

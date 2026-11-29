@@ -172,7 +172,7 @@ def _bybit_position_entry(secrets: dict, symbol: str) -> dict | None:
 _gate_contract_size_cache: dict = {}
 
 
-def _fetch_gate_contract_multiplier(contract: str, settle: str = "usdt") -> float:
+def _fetch_gate_contract_multiplier(contract: str, settle: str = "usdt", *, strict: bool = False) -> float:
     """Сколько монет в ОДНОМ контракте Gate Futures — тот же случай, что и
     у HTX выше (_fetch_htx_contract_size):
     "size" позиции отдаётся в количестве КОНТРАКТОВ, а не в монетах, свой
@@ -190,7 +190,6 @@ def _fetch_gate_contract_multiplier(contract: str, settle: str = "usdt") -> floa
     лог, тот же приём, что и у HTX."""
     if contract in _gate_contract_size_cache:
         return _gate_contract_size_cache[contract]
-    multiplier = 1.0
     try:
         resp = requests.get(
             f"https://api.gateio.ws/api/v4/futures/{settle}/contracts/{contract}",
@@ -201,9 +200,14 @@ def _fetch_gate_contract_multiplier(contract: str, settle: str = "usdt") -> floa
         if not isinstance(data, dict) or data.get("quanto_multiplier") is None:
             raise RuntimeError(f"неожиданный формат ответа: {data}")
         multiplier = float(data["quanto_multiplier"])
+        if not 0 < multiplier < float("inf"):
+            raise ValueError("Некорректный размер контракта")
     except Exception as e:
+        if strict:
+            raise
         print(f"[entry_price/gate] Не удалось получить quanto_multiplier для {contract}, использую 1 "
               f"(объём позиции может быть занижен/завышен, если у контракта множитель ≠ 1): {e}")
+        return 1.0
     _gate_contract_size_cache[contract] = multiplier
     return multiplier
 
@@ -334,7 +338,7 @@ def _dydx_position_entry(secrets: dict, symbol: str) -> dict | None:
 _htx_contract_size_cache: dict = {}
 
 
-def _fetch_htx_contract_size(contract_code: str) -> float:
+def _fetch_htx_contract_size(contract_code: str, *, strict: bool = False) -> float:
     """
     Сколько монет в ОДНОМ контракте HTX linear swap — тот же случай, что и
     у биржи (см. _fetch_htx_contract_size выше): объём позиции ("volume")
@@ -348,7 +352,6 @@ def _fetch_htx_contract_size(contract_code: str) -> float:
     """
     if contract_code in _htx_contract_size_cache:
         return _htx_contract_size_cache[contract_code]
-    contract_size = 1.0
     try:
         from funding_report import HTX_BASE_URL, _get_htx_proxies
         resp = requests.get(
@@ -362,9 +365,14 @@ def _fetch_htx_contract_size(contract_code: str) -> float:
         if not isinstance(item, dict) or item.get("contract_size") is None:
             raise RuntimeError(f"неожиданный формат ответа: {data}")
         contract_size = float(item["contract_size"])
+        if not 0 < contract_size < float("inf"):
+            raise ValueError("Некорректный размер контракта")
     except Exception as e:
+        if strict:
+            raise
         print(f"[entry_price/htx] Не удалось получить contract_size для {contract_code}, использую 1 "
               f"(объём позиции может быть занижен/завышен, если у контракта множитель ≠ 1): {e}")
+        return 1.0
     _htx_contract_size_cache[contract_code] = contract_size
     return contract_size
 
