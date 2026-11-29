@@ -179,7 +179,7 @@ def _fetch_gate_open_shorts(secrets: dict, settle: str = "usdt") -> list:
             # споте (реальный баг: SIREN_USDT, множитель 100 — 29.10.2026).
             multiplier = _fetch_gate_contract_multiplier(p["contract"], settle)
             out.append({
-                "symbol": p["contract"], "qty": abs(size) * multiplier, "book_qty": abs(size), "entry_time_ms": None, "time_is_exact": False,
+                "symbol": p["contract"], "qty": abs(size) * multiplier, "entry_time_ms": None, "time_is_exact": False,
                 "price": float(price) if price else None,
             })
     return out
@@ -285,7 +285,7 @@ def _fetch_htx_open_shorts(secrets: dict) -> list:
             price = p.get("open_avg_price")
             created_time = p.get("created_time")
             out.append({
-                "symbol": p["contract_code"], "qty": volume * contract_size, "book_qty": volume,
+                "symbol": p["contract_code"], "qty": volume * contract_size,
                 "entry_time_ms": int(created_time) if created_time else None,
                 "time_is_exact": created_time is not None,
                 "price": float(price) if price else None,
@@ -303,7 +303,7 @@ def _fetch_kucoin_open_shorts(secrets: dict) -> list:
         if p.get("isOpen") and qty < 0:  # отрицательный currentQty == шорт (см. докстринг модуля)
             price = p.get("avgEntryPrice")
             out.append({
-                "symbol": p["symbol"], "qty": abs(qty), "book_qty": abs(qty),
+                "symbol": p["symbol"], "qty": abs(qty),
                 "entry_time_ms": int(p["openingTimestamp"]) if p.get("openingTimestamp") else None,
                 "time_is_exact": True,
                 "price": float(price) if price else None,

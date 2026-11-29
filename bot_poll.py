@@ -608,7 +608,7 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
             print(f"[close_spread] Ошибка отчёта ({type(error).__name__})", flush=True)
             send_message(token, chat_id, "Не удалось прочитать таблицу позиций. Проверьте подключение Google Sheets.")
             return
-        chunk = "Спред закрытия по стаканам, без комиссий. Объёмы: доступный остаток спота и открытый шорт. Сумма = выручка за спот − стоимость выкупа шорта. USDT, USDC и USD считаются 1:1."
+        chunk = "Спред закрытия по стаканам, без комиссий. Для обеих ног используется количество монет из W. Сумма = выручка за спот − стоимость выкупа шорта. USDT, USDC и USD считаются 1:1."
         for line in lines or ["Открытых пар не найдено."]:
             if len(chunk) + len(line) > 3800:
                 send_message(token, chat_id, chunk)

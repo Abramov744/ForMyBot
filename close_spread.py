@@ -6,11 +6,6 @@ from math import isfinite
 import requests
 from gspread.utils import ValueRenderOption
 
-from balances import (
-    fetch_bingx_spot_balance, fetch_bybit_spot_available, fetch_gate_spot_balance,
-    fetch_htx_spot_balance, fetch_kucoin_spot_balance, fetch_ourbit_spot_balance,
-)
-
 from entry_price import _base_asset, _fetch_gate_contract_multiplier, _fetch_htx_contract_size
 from funding_report import (
     BINGX_BASE_URL, DYDX_INDEXER_BASE_URL, HTX_BASE_URL, LIGHTER_BASE_URL,
@@ -25,24 +20,7 @@ from sheets_sync import (
 from short_position_tracker import _OPEN_SHORTS_FETCHERS
 
 _COL_SPOT_EXCHANGE = 11  # M, считая от B
-_SPOT_BALANCE_FETCHERS = {
-    "gate": fetch_gate_spot_balance,
-    "kucoin": fetch_kucoin_spot_balance,
-    "htx": fetch_htx_spot_balance,
-    "bingx": fetch_bingx_spot_balance,
-    "ourbit": fetch_ourbit_spot_balance,
-}
-
-
-def _spot_available(exchange, secrets):
-    api_key = secrets[f"{exchange}_api_key"]
-    api_secret = secrets[f"{exchange}_api_secret"]
-    if exchange == "bybit":
-        return fetch_bybit_spot_available(api_key, api_secret)
-    args = (api_key, api_secret)
-    if exchange == "kucoin":
-        args += (secrets["kucoin_api_passphrase"],)
-    return _SPOT_BALANCE_FETCHERS[exchange](*args, available_only=True)
+_COL_COIN_QTY = 21  # W, считая от B
 
 
 def _get(url, params=None, proxies=None):
@@ -72,7 +50,7 @@ def _spot_bids(exchange, coin):
     if exchange == "gate":
         return _gate_book(f"{coin}_USDT", False, "bids")
     if exchange == "kucoin":
-        return _get("https://api.kucoin.com/api/v1/market/orderbook/level2_100",
+        return _get("https://api.kucoin.com/api/v3/market/orderbook/level2_100",
                     {"symbol": f"{coin}-USDT"}, _get_kucoin_proxies())["data"]["bids"]
     if exchange == "htx":
         return _get("https://api.huobi.pro/market/depth",
@@ -88,14 +66,14 @@ def _spot_bids(exchange, coin):
 
 def _short_asks(exchange, symbol):
     if exchange == "aster":
-        return _get("https://fapi.asterdex.com/fapi/v3/depth",
-                    {"symbol": symbol, "limit": 100})["asks"]
+        return _get("https://fapi.asterdex.com/fapi/v1/depth",
+                    {"symbol": symbol, "limit": 1000})["asks"]
     if exchange == "bybit":
         return _bybit_book(symbol, "linear", "a")
     if exchange == "gate":
         return _gate_book(symbol, True, "asks")
     if exchange == "kucoin":
-        return _get("https://api-futures.kucoin.com/api/v1/level2/depth100",
+        return _get("https://api-futures.kucoin.com/api/v1/level2/snapshot",
                     {"symbol": symbol}, _get_kucoin_proxies())["data"]["asks"]
     if exchange == "htx":
         return _get(f"{HTX_BASE_URL}/linear-swap-ex/market/depth",
@@ -113,11 +91,8 @@ def _short_asks(exchange, symbol):
     raise ValueError(f"Для биржи шорта {exchange} нет адаптера стакана")
 
 
-def _short_coin_qty(exchange, short):
-    """Переводит объём линейного шорта из контрактов в монеты."""
-    if "book_qty" not in short:
-        return short["qty"]
-    symbol = short["symbol"]
+def _short_book_unit(exchange, symbol):
+    """Количество монет в единице объёма фьючерсного стакана."""
     if exchange == "gate":
         multiplier = _fetch_gate_contract_multiplier(symbol, strict=True)
     elif exchange == "htx":
@@ -129,10 +104,10 @@ def _short_coin_qty(exchange, short):
             raise ValueError("Для расчёта нужен линейный контракт с котировкой USDT или USDC")
         multiplier = float(contract["multiplier"])
     else:
-        raise ValueError("Неизвестная единица объёма шорта")
+        return 1.0
     if not isfinite(multiplier) or multiplier <= 0:
         raise ValueError("Некорректный множитель контракта")
-    return short["book_qty"] * multiplier
+    return multiplier
 
 
 def _vwap(levels, qty, *, selling):
@@ -154,30 +129,25 @@ def _vwap(levels, qty, *, selling):
 
 def _active_pairs():
     worksheet = _with_sheets_retry(_open_worksheet)
-    rows = _with_sheets_retry(worksheet.get, f"B{_FIRST_DATA_ROW}:O",
+    rows = _with_sheets_retry(worksheet.get, f"B{_FIRST_DATA_ROW}:W",
                              value_render_option=ValueRenderOption.unformatted)
     pairs = defaultdict(list)
     for number, row in enumerate(rows, _FIRST_DATA_ROW):
-        fields = row + [None] * (_COL_EXCHANGE2 + 1 - len(row))
-        coin, status, spot, future = (fields[index] for index in (
-            _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2,
+        fields = row + [None] * (_COL_COIN_QTY + 1 - len(row))
+        coin, status, spot, future, qty = (fields[index] for index in (
+            _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2, _COL_COIN_QTY,
         ))
         if coin and str(status).strip().lower() == "active":
             key = (str(future or "").strip().lower(), _extract_coin_base(str(coin)))
-            pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot")))
+            pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty))
     return pairs
 
 
 def build_close_spread_report(secrets):
     pairs = _active_pairs()
-    spot_pairs = defaultdict(int)
-    for (_, coin), rows in pairs.items():
-        for _, spot in rows:
-            spot_pairs[spot, coin] += 1
     lines = []
     pending = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        spot_balances = {}
         markets = {
             exchange: pool.submit(fetch, secrets)
             for exchange, (fetch, key) in _OPEN_SHORTS_FETCHERS.items()
@@ -202,43 +172,37 @@ def build_close_spread_report(secrets):
                 if len(positions) != 1 or len(rows) != 1:
                     lines.append(f"{label} — нужна одна открытая позиция и одна активная строка (найдено {len(positions)} и {len(rows)}).")
                     continue
-                number, spot = rows[0]
+                number, spot, qty_cell = rows[0]
                 label = f"{coin} · {spot or '?'} / {exchange} · строка {number}"
                 if not spot or "," in spot or "/" in spot:
                     lines.append(f"{label} — укажите одну спот-биржу в M.")
                     continue
-                if spot != "bybit" and spot not in _SPOT_BALANCE_FETCHERS:
-                    lines.append(f"{label} — для площадки недоступен баланс спота.")
+                try:
+                    qty = float(qty_cell)
+                    if not isfinite(qty) or qty <= 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    lines.append(f"{label} — в W нужен положительный объём в монетах.")
                     continue
-                if spot_pairs[spot, coin] > 1:
-                    lines.append(f"{label} — один баланс спота указан в нескольких активных строках.")
-                    continue
-                if spot not in spot_balances:
-                    spot_balances[spot] = pool.submit(_spot_available, spot, secrets)
-                short = positions[0]
+                symbol = positions[0]["symbol"]
                 pending.append((
-                    label, coin, short, spot_balances[spot],
+                    label, qty,
                     pool.submit(_spot_bids, spot, coin),
-                    pool.submit(_short_asks, exchange, short["symbol"]),
-                    pool.submit(_short_coin_qty, exchange, short),
+                    pool.submit(_short_asks, exchange, symbol),
+                    pool.submit(_short_book_unit, exchange, symbol),
                 ))
 
-        for label, coin, short, balance, bids, asks, coin_qty in pending:
+        for label, qty, bids, asks, book_unit in pending:
             try:
-                spot_qty = balance.result().get(coin, 0.0)
-                if not isfinite(spot_qty) or spot_qty < 0:
-                    raise ValueError("Некорректный остаток спота")
+                short_book_qty = qty / book_unit.result()
             except Exception as error:
-                print(f"[close_spread] {label} / баланс спота: {type(error).__name__}", flush=True)
-                lines.append(f"{label} — не удалось получить доступный баланс спота.")
-                continue
-            if spot_qty == 0:
-                lines.append(f"{label} — нет доступного остатка спота.")
+                print(f"[close_spread] {label} / множитель контракта: {type(error).__name__}", flush=True)
+                lines.append(f"{label} — не удалось перевести объём W в единицы стакана шорта.")
                 continue
             prices = []
-            for leg, book, qty, selling in (
-                ("спот", bids, spot_qty, True),
-                ("шорт", asks, short.get("book_qty", short["qty"]), False),
+            for leg, book, book_qty, selling in (
+                ("спот", bids, qty, True),
+                ("шорт", asks, short_book_qty, False),
             ):
                 try:
                     levels = book.result()
@@ -247,7 +211,7 @@ def build_close_spread_report(secrets):
                     lines.append(f"{label} — {leg}: стакан недоступен.")
                     break
                 try:
-                    prices.append(_vwap(levels, qty, selling=selling))
+                    prices.append(_vwap(levels, book_qty, selling=selling))
                 except (TypeError, ValueError) as error:
                     print(f"[close_spread] {label} / {leg}: {error}", flush=True)
                     lines.append(f"{label} — {leg}: нет расчёта на полный объём по доступной глубине.")
@@ -256,21 +220,17 @@ def build_close_spread_report(secrets):
                 sell, buy = prices
                 spread = (sell / buy - 1) * 100
                 spread_marker = "🟢" if spread > 0 else "🔴" if spread < 0 else "⚪"
-                try:
-                    short_qty = coin_qty.result()
-                    cash_difference = spot_qty * sell - short_qty * buy
-                    amount = f"{cash_difference:+.2f} USDT"
-                except Exception as error:
-                    print(f"[close_spread] {label} / объём шорта: {type(error).__name__}", flush=True)
-                    amount = "сумма недоступна: не удалось перевести контракты в монеты"
+                spot_value = qty * sell
+                short_value = qty * buy
+                difference = spot_value - short_value
                 lines.append(
-                    f"{label}\nСпот продать: {spot_qty:g} @ {sell:.8g} · шорт выкупить: "
-                    f"{short.get('book_qty', short['qty']):g} "
-                    f"{'контр.' if 'book_qty' in short else 'монет'} @ {buy:.8g}\n"
-                    f"{spread_marker} Спред: {spread:+.2f}% · Разница сумм: {amount}"
+                    f"{label}\nОбъём W: {qty:g} монет\n"
+                    f"Спот продать: {sell:.8g} · {spot_value:.2f} USDT\n"
+                    f"Шорт выкупить: {buy:.8g} · {short_value:.2f} USDT\n"
+                    f"{spread_marker} Спред: {spread:+.2f}% · Разница сумм: {difference:+.2f} USDT"
                 )
     for (exchange, coin), rows in pairs.items():
         if (exchange, coin) not in matched:
-            for number, _ in rows:
+            for number, _, _ in rows:
                 lines.append(f"{coin} · {exchange or '?'} · строка {number} — открытый шорт не подтверждён.")
     return lines
