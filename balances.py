@@ -533,6 +533,15 @@ def fetch_bybit_crypto_loan_balance(api_key: str, api_secret: str) -> tuple[floa
     return net, "; ".join(notes)
 
 
+def fetch_bybit_spot_available(api_key: str, api_secret: str) -> dict:
+    """Переводимый остаток UTA без фондового кошелька и Earn."""
+    data = _bybit_signed_get(
+        "/v5/asset/transfer/query-account-coins-balance",
+        [("accountType", "UNIFIED")], api_key, api_secret,
+    )
+    return {coin["coin"]: float(coin["transferBalance"]) for coin in data["result"]["balance"]}
+
+
 def fetch_bybit_balance(api_key: str, api_secret: str) -> dict:
     """
     Unified Trading Account (totalEquity, /v5/account/wallet-balance) +
@@ -639,7 +648,7 @@ def fetch_gate_futures_balance(api_key: str, api_secret: str, settle: str = "usd
     return total + unrealised_pnl
 
 
-def fetch_gate_spot_balance(api_key: str, api_secret: str) -> dict:
+def fetch_gate_spot_balance(api_key: str, api_secret: str, *, available_only: bool = False) -> dict:
     """GET /api/v4/spot/accounts — та же подпись, что и futures/accounts
     (Gate API v4 подписывает GET без тела одинаково для всех продуктов).
     Возвращает {CURRENCY: available+locked} по ненулевым балансам."""
@@ -658,7 +667,9 @@ def fetch_gate_spot_balance(api_key: str, api_secret: str) -> dict:
 
     out = {}
     for a in (data if isinstance(data, list) else []):
-        amount = float(a.get("available", 0) or 0) + float(a.get("locked", 0) or 0)
+        amount = float(a.get("available", 0) or 0)
+        if not available_only:
+            amount += float(a.get("locked", 0) or 0)
         if amount > 0:
             out[a["currency"]] = amount
     return out
@@ -692,7 +703,7 @@ def fetch_kucoin_ticker_prices() -> dict:
     return prices
 
 
-def fetch_kucoin_spot_balance(api_key: str, api_secret: str, api_passphrase: str) -> dict:
+def fetch_kucoin_spot_balance(api_key: str, api_secret: str, api_passphrase: str, *, available_only: bool = False) -> dict:
     """
     GET /api/v1/accounts без параметров — ПОДТВЕРЖДЕНО (офиц. документация
     KuCoin, раздел Get Accounts), что без фильтра отдаются СРАЗУ ВСЕ счета:
@@ -708,8 +719,11 @@ def fetch_kucoin_spot_balance(api_key: str, api_secret: str, api_passphrase: str
     data = _kucoin_signed_get("https://api.kucoin.com", "/api/v1/accounts", api_key, api_secret, api_passphrase)
     out: dict = {}
     for a in (data.get("data") or []):
+        if available_only and a.get("type") != "trade":
+            continue
         try:
-            amount = float(a.get("balance", 0) or 0)
+            field = "available" if available_only else "balance"
+            amount = float(a.get(field, 0) or 0)
         except (TypeError, ValueError):
             continue
         if amount > 0:
@@ -939,7 +953,7 @@ def _htx_spot_account_id(api_key: str, api_secret: str) -> str:
     raise RuntimeError(f"HTX spot: аккаунт типа 'spot' не найден среди {data.get('data')}")
 
 
-def fetch_htx_spot_balance(api_key: str, api_secret: str) -> dict:
+def fetch_htx_spot_balance(api_key: str, api_secret: str, *, available_only: bool = False) -> dict:
     """
     GET /v1/account/accounts/{id}/balance — список по (currency, type),
     где type — "trade" (доступно) или "frozen" (в открытых ордерах);
@@ -951,6 +965,8 @@ def fetch_htx_spot_balance(api_key: str, api_secret: str) -> dict:
     data = _htx_spot_signed_get(f"/v1/account/accounts/{account_id}/balance", {}, api_key, api_secret)
     out: dict = {}
     for item in (data.get("data") or {}).get("list", []):
+        if available_only and item.get("type") != "trade":
+            continue
         try:
             amount = float(item.get("balance", 0) or 0)
         except (TypeError, ValueError):
@@ -1003,7 +1019,7 @@ def fetch_bingx_ticker_prices() -> dict:
     return prices
 
 
-def fetch_bingx_spot_balance(api_key: str, api_secret: str) -> dict:
+def fetch_bingx_spot_balance(api_key: str, api_secret: str, *, available_only: bool = False) -> dict:
     """GET /openApi/spot/v1/account/balance — ПОДТВЕРЖДЕНО офиц.
     документацией (bingx-api.github.io/docs, Account assets): data.balances[]
     = {asset, free, locked}. Возвращает {ASSET: free+locked} по ненулевым
@@ -1012,7 +1028,9 @@ def fetch_bingx_spot_balance(api_key: str, api_secret: str) -> dict:
     out: dict = {}
     for b in (data.get("data") or {}).get("balances", []):
         try:
-            amount = float(b.get("free", 0) or 0) + float(b.get("locked", 0) or 0)
+            amount = float(b.get("free", 0) or 0)
+            if not available_only:
+                amount += float(b.get("locked", 0) or 0)
         except (TypeError, ValueError):
             continue
         if amount > 0:
@@ -1063,7 +1081,7 @@ def fetch_ourbit_ticker_prices() -> dict:
     return prices
 
 
-def fetch_ourbit_spot_balance(api_key: str, api_secret: str) -> dict:
+def fetch_ourbit_spot_balance(api_key: str, api_secret: str, *, available_only: bool = False) -> dict:
     """
     GET /api/v3/account — query_string (timestamp+recvWindow) подписывается
     через funding_report._ourbit_sign без сортировки параметров; ключ
@@ -1101,7 +1119,9 @@ def fetch_ourbit_spot_balance(api_key: str, api_secret: str) -> dict:
 
     out = {}
     for b in data["balances"]:
-        amount = float(b.get("free", 0) or 0) + float(b.get("locked", 0) or 0)
+        amount = float(b.get("free", 0) or 0)
+        if not available_only:
+            amount += float(b.get("locked", 0) or 0)
         if amount > 0:
             out[b["asset"]] = amount
     return out

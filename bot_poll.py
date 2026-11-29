@@ -82,7 +82,7 @@ BUTTON_CALENDAR = "📅 Календарь"
 BUTTON_POSITIONS = "📈 Открытые позиции"
 BUTTON_RATES = "🔮 Ставка финансирования"
 BUTTON_BALANCE = "💰 Баланс"
-BUTTON_CLOSE = "Закрытие позиций"
+BUTTON_CLOSE = "🚪 Закрытие позиций"
 
 MONTH_NAMES_RU = {
     1: "Январь", 2: "Февраль", 3: "Март", 4: "Апрель",
@@ -600,7 +600,7 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
     elif text == BUTTON_BALANCE:
         text = "/balance"
 
-    if text == BUTTON_CLOSE or re.fullmatch(r"/close(?:@\w+)?", text, re.IGNORECASE):
+    if text in (BUTTON_CLOSE, "Закрытие позиций") or re.fullmatch(r"/close(?:@\w+)?", text, re.IGNORECASE):
         send_message(token, chat_id, "Проверяю стаканы открытых позиций…")
         try:
             lines = build_close_spread_report(secrets)
@@ -608,7 +608,7 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
             print(f"[close_spread] Ошибка отчёта ({type(error).__name__})", flush=True)
             send_message(token, chat_id, "Не удалось прочитать таблицу позиций. Проверьте подключение Google Sheets.")
             return
-        chunk = "Спред закрытия по средневзвешенным ценам, без комиссий. Сумма = выручка за спот − стоимость выкупа шорта. USDT, USDC и USD считаются 1:1."
+        chunk = "Спред закрытия по стаканам, без комиссий. Объёмы: доступный остаток спота и открытый шорт. Сумма = выручка за спот − стоимость выкупа шорта. USDT, USDC и USD считаются 1:1."
         for line in lines or ["Открытых пар не найдено."]:
             if len(chunk) + len(line) > 3800:
                 send_message(token, chat_id, chunk)
