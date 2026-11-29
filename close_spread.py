@@ -110,21 +110,38 @@ def _short_book_unit(exchange, symbol):
     return multiplier
 
 
-def _vwap(levels, qty, *, selling):
-    if not isfinite(qty) or qty <= 0:
-        raise ValueError("нужен положительный объём закрытия")
+def _sorted_levels(levels, *, selling):
     parsed = [(float(price), float(size)) for price, size, *_ in levels]
     if any(not isfinite(price) or price <= 0 or not isfinite(size) or size < 0 for price, size in parsed):
         raise ValueError("некорректные уровни стакана")
+    return sorted(parsed, key=lambda level: level[0], reverse=selling)
+
+
+def _vwap(levels, qty):
     remaining = qty
     value = 0.0
-    for price, size in sorted(parsed, key=lambda level: level[0], reverse=selling):
+    for price, size in levels:
         filled = min(remaining, size)
         value += filled * price
         remaining -= filled
         if remaining <= qty * 1e-12:
             return value / (qty - remaining)
     raise ValueError(f"недостаточно глубины ({qty - remaining:g} из {qty:g})")
+
+
+def _spread_at_100_usdt(bids, asks, position_qty, coins_per_unit):
+    """Выкуп шорта на 100 USDT и продажа того же числа монет на споте."""
+    remaining = 100.0
+    coin_qty = 0.0
+    for price, size in asks:
+        take = min(size * coins_per_unit, position_qty - coin_qty, remaining / price)
+        coin_qty += take
+        remaining -= take * price
+        if remaining <= 1e-9:
+            break
+    else:
+        raise ValueError("не хватает объёма позиции или глубины шорта на 100 USDT")
+    return _vwap(bids, coin_qty) * coin_qty - 100.0
 
 
 def _active_pairs():
@@ -194,41 +211,45 @@ def build_close_spread_report(secrets):
 
         for label, qty, bids, asks, book_unit in pending:
             try:
-                short_book_qty = qty / book_unit.result()
+                coins_per_unit = book_unit.result()
             except Exception as error:
                 print(f"[close_spread] {label} / множитель контракта: {type(error).__name__}", flush=True)
                 lines.append(f"{label} — не удалось перевести объём W в единицы стакана шорта.")
                 continue
-            prices = []
-            for leg, book, book_qty, selling in (
-                ("спот", bids, qty, True),
-                ("шорт", asks, short_book_qty, False),
-            ):
-                try:
-                    levels = book.result()
-                except Exception as error:
-                    print(f"[close_spread] {label} / {leg}: {type(error).__name__}", flush=True)
-                    lines.append(f"{label} — {leg}: стакан недоступен.")
-                    break
-                try:
-                    prices.append(_vwap(levels, book_qty, selling=selling))
-                except (TypeError, ValueError) as error:
-                    print(f"[close_spread] {label} / {leg}: {error}", flush=True)
-                    lines.append(f"{label} — {leg}: нет расчёта на полный объём по доступной глубине.")
-                    break
-            if len(prices) == 2:
-                sell, buy = prices
+            try:
+                spot_levels = _sorted_levels(bids.result(), selling=True)
+                short_levels = _sorted_levels(asks.result(), selling=False)
+            except Exception as error:
+                print(f"[close_spread] {label} / стаканы: {type(error).__name__}", flush=True)
+                lines.append(f"{label} — не удалось получить стаканы для расчёта.")
+                continue
+
+            details = [label, f"Объём W: {qty:g} монет"]
+            try:
+                sell = _vwap(spot_levels, qty)
+                buy = _vwap(short_levels, qty / coins_per_unit)
+            except ValueError as error:
+                print(f"[close_spread] {label} / полный объём: {error}", flush=True)
+                details.append("Недостаточно глубины для закрытия всего объёма W.")
+            else:
                 spread = (sell / buy - 1) * 100
                 spread_marker = "🟢" if spread > 0 else "🔴" if spread < 0 else "⚪"
                 spot_value = qty * sell
                 short_value = qty * buy
-                difference = spot_value - short_value
-                lines.append(
-                    f"{label}\nОбъём W: {qty:g} монет\n"
-                    f"Спот продать: {sell:.8g} · {spot_value:.2f} USDT\n"
-                    f"Шорт выкупить: {buy:.8g} · {short_value:.2f} USDT\n"
-                    f"{spread_marker} Спред: {spread:+.2f}% · Разница сумм: {difference:+.2f} USDT"
-                )
+                details.extend((
+                    f"Спот продать: {sell:.8g} · {spot_value:.2f} USDT",
+                    f"Шорт выкупить: {buy:.8g} · {short_value:.2f} USDT",
+                    f"{spread_marker} Спред: {spread:+.2f}% · Разница сумм: {spot_value - short_value:+.2f} USDT",
+                ))
+
+            try:
+                partial_spread = _spread_at_100_usdt(spot_levels, short_levels, qty, coins_per_unit)
+            except ValueError:
+                details.append("Спред на 100 USDT: недостаточно объёма позиции или глубины стакана.")
+            else:
+                marker = "🟢" if round(partial_spread, 2) > 0 else "🔴" if round(partial_spread, 2) < 0 else "⚪"
+                details.append(f"{marker} Спред на 100 USDT: {partial_spread:+.2f} USD")
+            lines.append("\n".join(details))
     for (exchange, coin), rows in pairs.items():
         if (exchange, coin) not in matched:
             for number, _, _ in rows:
