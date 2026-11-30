@@ -1,6 +1,8 @@
 """Оценка закрытия арбитражных пар по публичным стаканам."""
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from math import isfinite
 
 import requests
@@ -11,7 +13,7 @@ from funding_report import (
     BINGX_BASE_URL, DYDX_INDEXER_BASE_URL, HTX_BASE_URL, LIGHTER_BASE_URL,
     OURBIT_BASE_URL, _get_bingx_proxies, _get_dydx_proxies, _get_gate_proxies,
     _get_htx_proxies, _get_kucoin_proxies, _get_ourbit_proxies, _get_proxies,
-    fetch_lighter_markets,
+    MSK, fetch_lighter_markets, send_telegram_broadcast,
 )
 from sheets_sync import (
     _COL_COIN, _COL_EXCHANGE2, _COL_STATUS, _FIRST_DATA_ROW,
@@ -21,6 +23,7 @@ from short_position_tracker import _OPEN_SHORTS_FETCHERS
 
 _COL_SPOT_EXCHANGE = 11  # M, считая от B
 _COL_COIN_QTY = 21  # W, считая от B
+_ALERT_THRESHOLD_PCT = 0.0
 
 
 def _get(url, params=None, proxies=None):
@@ -160,9 +163,10 @@ def _active_pairs():
     return pairs
 
 
-def build_close_spread_report(secrets):
+def build_close_spread_report(secrets, *, min_spread=None):
     pairs = _active_pairs()
     lines = []
+    alerts = []
     pending = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         markets = {
@@ -230,9 +234,13 @@ def build_close_spread_report(secrets):
                 buy = _vwap(short_levels, qty / coins_per_unit)
             except ValueError as error:
                 print(f"[close_spread] {label} / полный объём: {error}", flush=True)
+                if min_spread is not None:
+                    continue
                 details.append("Недостаточно глубины для закрытия всего объёма W.")
             else:
                 spread = (sell / buy - 1) * 100
+                if min_spread is not None and spread < min_spread:
+                    continue
                 spread_marker = "🟢" if spread > 0 else "🔴" if spread < 0 else "⚪"
                 spot_value = qty * sell
                 short_value = qty * buy
@@ -249,9 +257,38 @@ def build_close_spread_report(secrets):
             else:
                 marker = "🟢" if round(partial_spread, 2) > 0 else "🔴" if round(partial_spread, 2) < 0 else "⚪"
                 details.append(f"{marker} Спред на 100 USDT: {partial_spread:+.2f} USD")
-            lines.append("\n".join(details))
+            (lines if min_spread is None else alerts).append("\n".join(details))
     for (exchange, coin), rows in pairs.items():
         if (exchange, coin) not in matched:
             for number, _, _ in rows:
                 lines.append(f"{coin} · {exchange or '?'} · строка {number} — открытый шорт не подтверждён.")
-    return lines
+    return lines if min_spread is None else alerts
+
+
+def _next_close_spread_check(now):
+    """Следующий часовой запуск в интервале 07:00–23:00 МСК включительно."""
+    next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    return next_hour.replace(hour=max(7, next_hour.hour))
+
+
+def check_close_spread_alerts(secrets):
+    for report in build_close_spread_report(secrets, min_spread=_ALERT_THRESHOLD_PCT):
+        send_telegram_broadcast(
+            secrets["telegram_token"], secrets["telegram_chat_ids"],
+            f"🔔 Спред закрытия от {_ALERT_THRESHOLD_PCT:g}% · без комиссий\n\n{report}",
+        )
+
+
+def close_spread_alert_loop(secrets):
+    print(f"[close_spread] Проверка каждый час с 07:00 до 23:00 МСК, порог {_ALERT_THRESHOLD_PCT:g}%.", flush=True)
+    while True:
+        now = datetime.now(MSK)
+        scheduled = _next_close_spread_check(now)
+        time.sleep((scheduled - now).total_seconds())
+        # После паузы процесса не догоняем пропущенные часовые проверки.
+        if not timedelta(0) <= datetime.now(MSK) - scheduled < timedelta(minutes=1):
+            continue
+        try:
+            check_close_spread_alerts(secrets)
+        except Exception as error:
+            print(f"[close_spread] Ошибка фоновой проверки ({type(error).__name__})", flush=True)

@@ -60,6 +60,7 @@ import balances
 import calculator
 import entry_price
 from bot_worker import poll_forever
+from close_spread import close_spread_alert_loop
 from funding_alerts import alert_loop
 from funding_report import load_secrets
 from liquidation_alerts import liquidation_alert_loop
@@ -731,6 +732,7 @@ def main():
     # тогда просто не запускаем поток, а не падаем и не блокируем всё
     # остальное (веб-калькулятор/бот/алерты по-прежнему работают).
     if os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
+        threading.Thread(target=close_spread_alert_loop, args=(secrets,), daemon=True, name="close-spread-alerts").start()
         threading.Thread(target=sheet_sync_loop, args=(secrets,), daemon=True, name="sheet-sync").start()
         threading.Thread(target=daily_apr_loop, args=(secrets,), daemon=True, name="daily-apr-history").start()
         # Отдельный поток — не переиспользует sheet_sync_loop, у него другая
