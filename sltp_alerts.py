@@ -95,7 +95,7 @@ import requests
 from funding_report import (
     _get_proxies, _bybit_sign, _aster_sign, _gate_sign,
     _get_gate_proxies, _get_dydx_proxies, DYDX_INDEXER_BASE_URL,
-    LIGHTER_BASE_URL, fetch_lighter_markets,
+    LIGHTER_BASE_URL, fetch_lighter_markets, _cached_raw_positions, _lighter_positions_raw,
     _htx_signed_get,
     load_secrets, send_telegram_broadcast,
 )
@@ -643,7 +643,34 @@ def _fmt_alert(exchange: str, symbol: str, reason: tuple | None) -> str:
     return f"{emoji} Позиция {label} {symbol} закрыта по {kind_ru}{price_part}"
 
 
-def check_closed_positions(secrets: dict, prev_open: dict) -> dict:
+def _lighter_position_sides(secrets: dict) -> dict[str, str]:
+    """Снимок направлений открытых позиций: символ -> long/short."""
+    if "lighter_account_index" not in secrets:
+        return {}
+    markets = fetch_lighter_markets()
+    positions = _cached_raw_positions(
+        "lighter", lambda: _lighter_positions_raw(
+            secrets["lighter_account_index"], secrets["lighter_auth_token"],
+        ),
+    )
+    sides = {}
+    for pos in positions:
+        size = float(pos.get("position", pos.get("size", pos.get("position_size", 0))) or 0)
+        market_id = pos.get("market_id", pos.get("market_index"))
+        if size and market_id is not None:
+            sides[markets.get(market_id, f"MARKET_{market_id}")] = "long" if size > 0 else "short"
+    return sides
+
+
+def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: dict | None = None) -> dict:
+    if prev_lighter_sides is None:
+        prev_lighter_sides = {}
+    try:
+        current_lighter_sides = _lighter_position_sides(secrets)
+    except Exception as exc:
+        print(f"[sltp/lighter] Не удалось получить стороны текущих позиций: {exc}")
+        current_lighter_sides = {}
+
     """
     Один проход: сравнивает prev_open ({exchange: set(symbols)} с прошлой
     итерации) с текущим состоянием открытых позиций, шлёт алерт при
@@ -708,7 +735,7 @@ def check_closed_positions(secrets: dict, prev_open: dict) -> dict:
             price_fetcher = _CLOSE_PRICE_FETCHERS.get(exchange)
             if price_fetcher:
                 try:
-                    futures_close_price = price_fetcher(secrets, symbol)
+                    futures_close_price = (price_fetcher(secrets, symbol, prev_lighter_sides.get(symbol))\n                                               if exchange == "lighter" else price_fetcher(secrets, symbol))
                     if futures_close_price is None:
                         print(f"[sltp/{exchange}/{symbol}] Цена закрытия фьючерса не найдена "
                               f"в окне поиска.")
@@ -753,7 +780,7 @@ def check_closed_positions(secrets: dict, prev_open: dict) -> dict:
     for exchange in failed_exchanges:
         if exchange in prev_open:
             new_state[exchange] = prev_open[exchange]
-    return new_state
+    if "lighter" not in failed_exchanges:\n        prev_lighter_sides.clear()\n        prev_lighter_sides.update(current_lighter_sides)\n    return new_state
 
 
 def sltp_alert_loop(secrets: dict | None = None) -> None:
@@ -775,7 +802,7 @@ def sltp_alert_loop(secrets: dict | None = None) -> None:
                 prev_open = {ex: set(syms) for ex, syms in initial_open.items()}
                 first_run = False
             else:
-                prev_open = check_closed_positions(secrets, prev_open)
+                prev_open = check_closed_positions(secrets, prev_open, prev_lighter_sides)
         except Exception as e:
             print(f"[sltp] Ошибка цикла проверки: {e}", flush=True)
         time.sleep(interval_s)
