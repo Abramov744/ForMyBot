@@ -663,14 +663,6 @@ def _lighter_position_sides(secrets: dict) -> dict[str, str]:
 
 
 def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: dict | None = None) -> dict:
-    if prev_lighter_sides is None:
-        prev_lighter_sides = {}
-    try:
-        current_lighter_sides = _lighter_position_sides(secrets)
-    except Exception as exc:
-        print(f"[sltp/lighter] Не удалось получить стороны текущих позиций: {exc}")
-        current_lighter_sides = {}
-
     """
     Один проход: сравнивает prev_open ({exchange: set(symbols)} с прошлой
     итерации) с текущим состоянием открытых позиций, шлёт алерт при
@@ -785,7 +777,8 @@ def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: d
             new_state[exchange] = prev_open[exchange]
     if "lighter" not in failed_exchanges:
         prev_lighter_sides.clear()
-        prev_lighter_sides.update(current_lighter_sides)\n    return new_state
+        prev_lighter_sides.update(current_lighter_sides)
+    return new_state
 
 
 def sltp_alert_loop(secrets: dict | None = None) -> None:
