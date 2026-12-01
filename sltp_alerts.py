@@ -505,7 +505,7 @@ def _dydx_close_price(secrets: dict, symbol: str) -> float | None:
     return _vwap(trades)
 
 
-def _lighter_close_price(secrets: dict, symbol: str) -> float | None:
+def _lighter_close_price(secrets: dict, symbol: str, position_side: str | None = None) -> float | None:
     """
     GET /api/v1/trades — ПОДТВЕРЖДЕНО офиц. документацией apidocs.lighter.xyz
     (reference/trades: "Get trades for lighter accounts... auth is required
@@ -533,6 +533,10 @@ def _lighter_close_price(secrets: dict, symbol: str) -> float | None:
     market_id = next((mid for mid, sym in markets.items() if sym == symbol), None)
     if market_id is None:
         raise RuntimeError(f"Lighter: рынок для символа {symbol} не найден в orderBookDetails")
+
+    if position_side not in ("long", "short"):
+        print(f"[sltp/lighter/{symbol}] Неизвестна сторона закрываемой позиции; цену не записываю.")
+        return None
 
     account_index = int(secrets["lighter_account_index"])
     headers = {"authorization": secrets["lighter_auth_token"].strip()}
@@ -562,11 +566,16 @@ def _lighter_close_price(secrets: dict, symbol: str) -> float | None:
 
         reached_start = False
         for t in page:
-            t_ms = int(t["timestamp"]) * 1000
+            raw_timestamp = int(t["timestamp"])
+            t_ms = raw_timestamp if raw_timestamp >= 10**12 else raw_timestamp * 1000
             if t_ms < start_ms:
                 reached_start = True
                 continue
-            if t.get("bid_account_id") == account_index and t.get("price") and t.get("size"):
+            account_is_buyer = str(t.get("bid_account_id")) == str(account_index)
+            account_is_seller = str(t.get("ask_account_id")) == str(account_index)
+            # Закрытие лонга — продажа (наш ask); закрытие шорта — покупка (наш bid).
+            closing_fill = account_is_seller if position_side == "long" else account_is_buyer
+            if closing_fill and t.get("price") and t.get("size"):
                 trades.append((float(t["size"]), float(t["price"])))
 
         cursor = data.get("next_cursor")
