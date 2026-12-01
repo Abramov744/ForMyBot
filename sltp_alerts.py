@@ -735,7 +735,10 @@ def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: d
             price_fetcher = _CLOSE_PRICE_FETCHERS.get(exchange)
             if price_fetcher:
                 try:
-                    futures_close_price = (price_fetcher(secrets, symbol, prev_lighter_sides.get(symbol))\n                                               if exchange == "lighter" else price_fetcher(secrets, symbol))
+                    futures_close_price = (
+                        price_fetcher(secrets, symbol, prev_lighter_sides.get(symbol))
+                        if exchange == "lighter" else price_fetcher(secrets, symbol)
+                    )
                     if futures_close_price is None:
                         print(f"[sltp/{exchange}/{symbol}] Цена закрытия фьючерса не найдена "
                               f"в окне поиска.")
@@ -780,7 +783,9 @@ def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: d
     for exchange in failed_exchanges:
         if exchange in prev_open:
             new_state[exchange] = prev_open[exchange]
-    if "lighter" not in failed_exchanges:\n        prev_lighter_sides.clear()\n        prev_lighter_sides.update(current_lighter_sides)\n    return new_state
+    if "lighter" not in failed_exchanges:
+        prev_lighter_sides.clear()
+        prev_lighter_sides.update(current_lighter_sides)\n    return new_state
 
 
 def sltp_alert_loop(secrets: dict | None = None) -> None:
@@ -791,6 +796,7 @@ def sltp_alert_loop(secrets: dict | None = None) -> None:
     interval_s = max(30.0, SLTP_CHECK_INTERVAL_MINUTES * 60)
     print(f"[sltp] Запущен цикл проверки закрытий по SL/TP каждые {SLTP_CHECK_INTERVAL_MINUTES:.0f} мин.", flush=True)
 
+    prev_lighter_sides: dict[str, str] = {}
     first_run = True
     while True:
         try:
@@ -800,6 +806,10 @@ def sltp_alert_loop(secrets: dict | None = None) -> None:
                 # прямо на первой итерации и породят ложные алерты.
                 initial_open, _ = get_open_positions(secrets)
                 prev_open = {ex: set(syms) for ex, syms in initial_open.items()}
+                try:
+                    prev_lighter_sides = _lighter_position_sides(secrets)
+                except Exception as exc:
+                    print(f"[sltp/lighter] Не удалось сохранить сторону позиции: {exc}")
                 first_run = False
             else:
                 prev_open = check_closed_positions(secrets, prev_open, prev_lighter_sides)
