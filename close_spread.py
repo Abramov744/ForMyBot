@@ -24,6 +24,7 @@ from short_position_tracker import _OPEN_SHORTS_FETCHERS
 _COL_SPOT_EXCHANGE = 11  # M, считая от B
 _COL_COIN_QTY = 21  # W, считая от B
 _ALERT_THRESHOLD_PCT = 0.0
+_OURBIT_FUTURES_URL = "https://futures.ourbit.com"
 
 
 def _get(url, params=None, proxies=None):
@@ -68,6 +69,10 @@ def _spot_bids(exchange, coin):
 
 
 def _short_asks(exchange, symbol):
+    if exchange == "ourbit":
+        book = _get(f"{_OURBIT_FUTURES_URL}/api/v1/contract/depth/{symbol}",
+                    {"limit": 100}, _get_ourbit_proxies())
+        return book["data"]["asks"]
     if exchange == "aster":
         return _get("https://fapi.asterdex.com/fapi/v1/depth",
                     {"symbol": symbol, "limit": 1000})["asks"]
@@ -100,6 +105,12 @@ def _short_book_unit(exchange, symbol):
         multiplier = _fetch_gate_contract_multiplier(symbol, strict=True)
     elif exchange == "htx":
         multiplier = _fetch_htx_contract_size(symbol, strict=True)
+    elif exchange == "ourbit":
+        data = _get(f"{_OURBIT_FUTURES_URL}/api/v1/contract/detail", proxies=_get_ourbit_proxies())
+        contract = next((item for item in data["data"] if item.get("symbol") == symbol), None)
+        if contract is None:
+            raise ValueError(f"Контракт OurBit {symbol} не найден")
+        multiplier = float(contract["contractSize"])
     elif exchange == "kucoin":
         contract = _get(f"https://api-futures.kucoin.com/api/v1/contracts/{symbol}",
                         proxies=_get_kucoin_proxies())["data"]
@@ -158,7 +169,10 @@ def _active_pairs():
             _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2, _COL_COIN_QTY,
         ))
         if coin and str(status).strip().lower() == "active":
-            key = (str(future or "").strip().lower(), _extract_coin_base(str(coin)))
+            exchange = str(future or "").strip().lower()
+            if exchange in ("aurbit", "orbit"):
+                exchange = "ourbit"
+            key = (exchange, _extract_coin_base(str(coin)))
             pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty))
     return pairs
 
@@ -175,6 +189,7 @@ def build_close_spread_report(secrets, *, min_spread=None):
             if key in secrets
         }
         matched = set()
+        positions_to_price = []
         for exchange, future in markets.items():
             try:
                 shorts = future.result()
@@ -193,25 +208,37 @@ def build_close_spread_report(secrets, *, min_spread=None):
                 if len(positions) != 1 or len(rows) != 1:
                     lines.append(f"{label} — нужна одна открытая позиция и одна активная строка (найдено {len(positions)} и {len(rows)}).")
                     continue
-                number, spot, qty_cell = rows[0]
-                label = f"{coin} · {spot or '?'} / {exchange} · строка {number}"
-                if not spot or "," in spot or "/" in spot:
-                    lines.append(f"{label} — укажите одну спот-биржу в M.")
-                    continue
-                try:
-                    qty = float(qty_cell)
-                    if not isfinite(qty) or qty <= 0:
-                        raise ValueError
-                except (TypeError, ValueError):
-                    lines.append(f"{label} — в W нужен положительный объём в монетах.")
-                    continue
-                symbol = positions[0]["symbol"]
-                pending.append((
-                    label, qty,
-                    pool.submit(_spot_bids, spot, coin),
-                    pool.submit(_short_asks, exchange, symbol),
-                    pool.submit(_short_book_unit, exchange, symbol),
-                ))
+                positions_to_price.append((exchange, coin, positions[0]["symbol"], rows[0]))
+
+        # Для OurBit открытый шорт определяется по статусу строки, поэтому
+        # показываем оценку в ручном отчёте без фоновой рассылки.
+        for (exchange, coin), rows in pairs.items():
+            if exchange != "ourbit":
+                continue
+            matched.add((exchange, coin))
+            if min_spread is None:
+                positions_to_price.extend((exchange, coin, f"{coin}_USDT", row) for row in rows)
+
+        for exchange, coin, symbol, (number, spot, qty_cell) in positions_to_price:
+            label = f"{coin} · {spot or '?'} / {exchange} · строка {number}"
+            if exchange == "ourbit":
+                label += " · позиция указана в таблице"
+            if not spot or "," in spot or "/" in spot:
+                lines.append(f"{label} — укажите одну спот-биржу в M.")
+                continue
+            try:
+                qty = float(qty_cell)
+                if not isfinite(qty) or qty <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                lines.append(f"{label} — в W нужен положительный объём в монетах.")
+                continue
+            pending.append((
+                label, qty,
+                pool.submit(_spot_bids, spot, coin),
+                pool.submit(_short_asks, exchange, symbol),
+                pool.submit(_short_book_unit, exchange, symbol),
+            ))
 
         for label, qty, bids, asks, book_unit in pending:
             try:
