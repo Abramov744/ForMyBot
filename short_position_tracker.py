@@ -367,27 +367,7 @@ def check_for_new_shorts(secrets: dict) -> None:
     ws = _open_worksheet()
     rows = ws.get(f"B{_FIRST_DATA_ROW}:O")  # тот же открытый диапазон, что и в sheets_sync.sync_once
 
-    # next_row — НЕ _FIRST_DATA_ROW + len(rows) (было так до фикса, см.
-    # историю бага): открытый диапазон "B{FIRST}:O" тянет из Google Sheets
-    # ЗНАЧЕНИЯ, а не только "реально введённые пользователем данные" — если
-    # в столбце C (формула статуса) или любом другом столбце между B и O
-    # формула протянута заранее на много строк вперёд и возвращает "" для
-    # ещё не используемых строк, Sheets API всё равно отдаёт эту "" как
-    # значение этой строки, и len(rows) считает такие строки тоже —
-    # реальный случай: следующая строка уехала на #200 вместо места сразу
-    # после последней настоящей сделки (#107), потому что между ними
-    # формула в C была протянута на сотню строк вперёд. Вместо этого ищем
-    # ПОСЛЕДНЮЮ строку с непустой колонкой B (монета) — тот же признак
-    # "это настоящая строка", что уже используется везде в этом файле и в
-    # sheets_sync.py (_already_logged, sync_once, record_position_close).
-    last_used_offset = -1
-    for offset, row in enumerate(rows):
-        if len(row) > _COL_COIN and row[_COL_COIN].strip():
-            last_used_offset = offset
-    next_row = _FIRST_DATA_ROW + last_used_offset + 1
-
-    updates = []
-    new_rows_count = 0
+    candidates = []
     for exchange, (fetch_fn, required_key) in _OPEN_SHORTS_FETCHERS.items():
         if required_key not in secrets:
             continue
@@ -444,38 +424,60 @@ def check_for_new_shorts(secrets: dict) -> None:
                       f"на споте куплено {spot_result['qty']:g} (допуск ±{QTY_TOLERANCE:.0%}), строка не создана.", flush=True)
                 continue
 
-            row_number = next_row
-            next_row += 1
-            new_rows_count += 1
-            updates.append({"range": f"B{row_number}", "values": [[f"{coin_base}(spot/perp)"]]})
-            updates.append({"range": f"D{row_number}", "values": [[_format_open_time_msk(entry_time_ms)]]})
-            updates.append({"range": f"O{row_number}", "values": [[exchange]]})
-            updates.append({"range": f"W{row_number}", "values": [[round(spot_result["qty"], 8)]]})
-            updates.append({"range": f"X{row_number}", "values": [[round(spot_result["price"], 8)]]})
-            spot_exchanges_label = ", ".join(
-                f"{_SPOT_EXCHANGE_LABELS.get(ex, ex)} spot" for ex in spot_result["exchanges"]
-            )
-            updates.append({"range": f"M{row_number}", "values": [[spot_exchanges_label]]})
+            candidates.append((exchange, coin_base, entry_time_ms, spot_result, short, approx_note))
 
-            futures_price = short.get("price")
-            if futures_price is not None:
-                updates.append({"range": f"Y{row_number}", "values": [[round(futures_price, 8)]]})
-            else:
-                # Биржа не отдала цену входа в ожидаемом поле — оставляем Y
-                # пустой для ручного заполнения, а не пишем 0/угадываем
-                # (тот же принцип, что и везде в проекте с недостающими данными).
-                print(f"[short_position_tracker/{exchange}] {symbol}: не удалось определить среднюю цену "
-                      f"входа фьючерса — Y{row_number} оставлена пустой.", flush=True)
+    if not candidates:
+        print("[short_position_tracker] Проверка завершена, новых строк: 0.", flush=True)
+        return
 
-            print(f"[short_position_tracker] Новая строка {row_number}: {exchange}/{coin_base}, "
-                  f"объём шорта {short['qty']:g} ≈ спот {spot_result['qty']:g}{approx_note}, "
-                  f"цена спота {spot_result['price']:g} ({spot_exchanges_label}), "
-                  f"цена фьючерса {futures_price if futures_price is not None else '?'}.",
-                  flush=True)
+    # Пока шёл поиск спот-покупок, пользователь мог добавить строку вручную.
+    # Обновляем и список активных сделок, и номер последней занятой строки.
+    rows = ws.get(f"B{_FIRST_DATA_ROW}:O")
+    last_used_offset = max(
+        (offset for offset, row in enumerate(rows) if len(row) > _COL_COIN and row[_COL_COIN].strip()),
+        default=-1,
+    )
+    next_row = _FIRST_DATA_ROW + last_used_offset + 1
+    updates = []
+    queued = set()
+    for exchange, coin_base, entry_time_ms, spot_result, short, approx_note in candidates:
+        key = (exchange, coin_base)
+        if key in queued or _already_logged(rows, exchange, coin_base):
+            print(f"[short_position_tracker/{exchange}] {coin_base}: активная строка уже учтена, пропуск.", flush=True)
+            continue
+        queued.add(key)
+        symbol = short["symbol"]
+        futures_price = short.get("price")
+        row_number = next_row
+        next_row += 1
+        updates.append({"range": f"B{row_number}", "values": [[f"{coin_base}(spot/perp)"]]})
+        updates.append({"range": f"D{row_number}", "values": [[_format_open_time_msk(entry_time_ms)]]})
+        updates.append({"range": f"O{row_number}", "values": [[exchange]]})
+        updates.append({"range": f"W{row_number}", "values": [[round(spot_result["qty"], 8)]]})
+        updates.append({"range": f"X{row_number}", "values": [[round(spot_result["price"], 8)]]})
+        spot_exchanges_label = ", ".join(
+            f"{_SPOT_EXCHANGE_LABELS.get(ex, ex)} spot" for ex in spot_result["exchanges"]
+        )
+        updates.append({"range": f"M{row_number}", "values": [[spot_exchanges_label]]})
+
+        if futures_price is not None:
+            updates.append({"range": f"Y{row_number}", "values": [[round(futures_price, 8)]]})
+        else:
+            # Биржа не отдала цену входа в ожидаемом поле — оставляем Y
+            # пустой для ручного заполнения, а не пишем 0/угадываем
+            # (тот же принцип, что и везде в проекте с недостающими данными).
+            print(f"[short_position_tracker/{exchange}] {symbol}: не удалось определить среднюю цену "
+                  f"входа фьючерса — Y{row_number} оставлена пустой.", flush=True)
+
+        print(f"[short_position_tracker] Новая строка {row_number}: {exchange}/{coin_base}, "
+              f"объём шорта {short['qty']:g} ≈ спот {spot_result['qty']:g}{approx_note}, "
+              f"цена спота {spot_result['price']:g} ({spot_exchanges_label}), "
+              f"цена фьючерса {futures_price if futures_price is not None else '?'}.",
+              flush=True)
 
     if updates:
         ws.batch_update(updates, value_input_option=gspread.utils.ValueInputOption.user_entered)
-    print(f"[short_position_tracker] Проверка завершена, новых строк: {new_rows_count}.", flush=True)
+    print(f"[short_position_tracker] Проверка завершена, новых строк: {len(queued)}.", flush=True)
 
 
 SHORT_POSITION_CHECK_INTERVAL_MINUTES = float(os.environ.get("SHORT_POSITION_CHECK_INTERVAL_MINUTES", "60"))
