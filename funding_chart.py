@@ -312,7 +312,8 @@ def _collect_series(open_results: dict) -> dict:
     now_ms = int(time.time() * 1000)
     cutoff_ms = now_ms - MAX_CHART_LOOKBACK_DAYS * 24 * 60 * 60 * 1000
 
-    for exchange, (records, error) in open_results.items():
+    for exchange, result in open_results.items():
+        records, error = result[:2]
         if error or not records:
             continue
 

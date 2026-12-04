@@ -1724,10 +1724,9 @@ def fetch_all(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols=None) ->
             print(f"[HTX] Ошибка: {e}")
             results["htx"] = (None, str(e))
 
-    # OurBit: приватный funding ledger недоступен через подтверждённую
-    # API-key схему, поэтому используем отдельную оценку по публичным
-    # settled rates/fair-price и размерам из Google Sheet.
-    if "ourbit_api_key" in secrets:
+    # OurBit: позиции задаются вручную в Google Sheet; для оценки нужны
+    # публичные settled rates/fair-price, но API-ключ OurBit не требуется.
+    if os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
         try:
             import ourbit_funding_estimate
             records = ourbit_funding_estimate.fetch_sheet_estimates(start_ms, end_ms)
@@ -1986,7 +1985,7 @@ def fetch_all_windowed(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols
             print(f"[HTX] Ошибка: {e}")
             results["htx"] = (None, str(e))
 
-    if "ourbit_api_key" in secrets:
+    if os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
         try:
             import ourbit_funding_estimate
             records = ourbit_funding_estimate.fetch_sheet_estimates(start_ms, end_ms)
@@ -2320,10 +2319,13 @@ def fetch_all_time_open_positions(secrets: dict) -> dict:
             print(f"[dYdX/positions] Ошибка: {e}")
             results["dydx"] = (None, str(e))
 
-    if "ourbit_api_key" in secrets:
+    if os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
         try:
             import ourbit_funding_estimate
-            results["ourbit"] = (ourbit_funding_estimate.fetch_open_position_estimates(), None)
+            records, positions = ourbit_funding_estimate.fetch_open_position_estimates()
+            results["ourbit"] = (
+                records, None, positions,
+            )
         except Exception as e:
             print(f"[OurBit/positions estimate] Ошибка: {e}")
             results["ourbit"] = (None, str(e))
@@ -2356,13 +2358,32 @@ def build_open_positions_report(results: dict) -> str:
     for key, (label, income_field, symbol_field, asset_field) in field_map.items():
         if key not in results:
             continue
-        records, error = results[key]
+        result = results[key]
+        records, error = result[:2]
         any_section = True
         combined.append("")
         lines, totals = _section_lines(label, records, error, income_field, symbol_field, asset_field)
         combined.extend(lines)
         for asset, val in totals.items():
             all_totals[asset] += val
+        if key == "ourbit" and not error:
+            positions = result[2] if len(result) > 2 else []
+            for position in sorted(positions, key=lambda item: item["row_number"]):
+                opened = datetime.fromtimestamp(
+                    position["open_time_ms"] / 1000, tz=timezone.utc,
+                ).astimezone(MSK).strftime("%Y-%m-%d %H:%M МСК")
+                combined.append(
+                    f"  Позиция из строки {position['row_number']}: объём {position['qty']:g}, "
+                    f"открыта {opened}"
+                )
+                if position.get("futures_entry_price") is not None:
+                    combined.append(
+                        f"    Цена входа шорта: {position['futures_entry_price']:g}"
+                    )
+                if position.get("spot_entry_price") is not None:
+                    combined.append(
+                        f"    Цена входа спота: {position['spot_entry_price']:g}"
+                    )
 
     if not any_section:
         combined.append("Сейчас нет ни одной открытой позиции ни на одной подключённой бирже.")

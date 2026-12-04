@@ -119,7 +119,7 @@ FUNDING_ALERT_THRESHOLD = float(os.environ.get("FUNDING_ALERT_THRESHOLD", "0.0")
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
 "gate": "Gate", "kucoin": "KuCoin", "dydx": "dYdX",
-    "htx": "HTX",
+    "htx": "HTX", "ourbit": "OurBit",
 }
 
 # Дефолтный интервал выплат (часы), используется только если биржа не
@@ -144,10 +144,16 @@ LIGHTER_FUNDING_INTERVAL_HOURS = 1.0
 
 # ── Список сейчас открытых позиций по всем подключённым биржам ───────────────
 
-def get_open_positions(secrets: dict) -> tuple[dict, set]:
+def get_open_positions(
+    secrets: dict, include_sheet_positions: bool = False,
+) -> tuple[dict, set]:
     """
     ({"aster": ["BTCUSDT", ...], "bybit": [...], ...}, {биржи_с_ошибкой_запроса})
     — только подключённые биржи.
+
+    Ручные позиции OurBit из Google Sheet добавляются только при
+    include_sheet_positions=True для Telegram-отчёта; фоновые циклы не
+    используют их как сигнал открытой/закрытой позиции.
 
     ВТОРОЙ элемент — множество бирж, у которых запрос списка открытых
     позиций В ЭТОМ ВЫЗОВЕ завершился ошибкой (транзиентный сбой сети/прокси/
@@ -233,6 +239,25 @@ def get_open_positions(secrets: dict) -> tuple[dict, set]:
         except Exception as e:
             print(f"[alerts/htx] Не удалось получить открытые позиции: {e}")
             failed.add("htx")
+
+    # OurBit не предоставляет подтверждённый источник прогнозной ставки и
+    # приватного списка позиций. Включаем ручные строки только в отчёт /rates,
+    # не в фоновые алерты, чтобы не трактовать изменения таблицы как закрытие
+    # позиции и не рассылать непроверенные прогнозы.
+    if (
+        include_sheet_positions
+        and os.environ.get("GOOGLE_SHEET_ID")
+        and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    ):
+        try:
+            import ourbit_funding_estimate
+            result["ourbit"] = sorted({
+                position["symbol"]
+                for position in ourbit_funding_estimate.fetch_open_sheet_positions()
+            })
+        except Exception as e:
+            print(f"[rates/ourbit] Не удалось прочитать ручные позиции из Google Sheet: {e}")
+            failed.add("ourbit")
 
     return result, failed
 
@@ -876,7 +901,9 @@ def build_predicted_rates_report(secrets: dict) -> str:
     копируются заново.
     """
     lines = ["🔮 Прогнозная ставка funding по открытым позициям (на следующую выплату)"]
-    open_positions, failed_exchanges = get_open_positions(secrets)
+    open_positions, failed_exchanges = get_open_positions(
+        secrets, include_sheet_positions=True,
+    )
 
     if failed_exchanges:
         labels = ", ".join(EXCHANGE_LABELS.get(ex, ex) for ex in sorted(failed_exchanges))
@@ -894,6 +921,56 @@ def build_predicted_rates_report(secrets: dict) -> str:
         label = EXCHANGE_LABELS.get(exchange, exchange)
         lines.append("")
         lines.append(f"── {label} ──")
+
+        if exchange == "ourbit":
+            import ourbit_funding_estimate
+            try:
+                sheet_positions = ourbit_funding_estimate.fetch_open_sheet_positions()
+            except Exception as e:
+                lines.append(f"⚠️ Не удалось прочитать позиции из Google Sheet: {e}")
+                continue
+            positions_by_symbol: dict[str, list[dict]] = {}
+            for position in sheet_positions:
+                positions_by_symbol.setdefault(position["symbol"], []).append(position)
+            for symbol in symbols:
+                settled_error = None
+                try:
+                    settled = ourbit_funding_estimate.fetch_latest_settled_rate(symbol)
+                except Exception as e:
+                    lines.append(f"⚠️ {symbol}: не удалось получить последнюю ставку: {e}")
+                    settled = None
+                    settled_error = e
+                for position in positions_by_symbol.get(symbol, []):
+                    opened = datetime.fromtimestamp(
+                        position["open_time_ms"] / 1000, tz=timezone.utc,
+                    ).astimezone(MSK).strftime("%Y-%m-%d %H:%M МСК")
+                    line = (
+                        f"📋 {symbol}: объём {position['qty']:g}, открыта {opened} "
+                        f"(строка {position['row_number']})"
+                    )
+                    if position.get("futures_entry_price") is not None:
+                        line += f"\n   Цена входа шорта: {position['futures_entry_price']:g}"
+                    if position.get("spot_entry_price") is not None:
+                        line += f"\n   Цена входа спота: {position['spot_entry_price']:g}"
+                    if settled:
+                        rate = float(settled["rate"])
+                        interval_hours = float(settled["interval_hours"])
+                        settled_at = datetime.fromtimestamp(
+                            settled["time_ms"] / 1000, tz=timezone.utc,
+                        ).astimezone(MSK).strftime("%Y-%m-%d %H:%M МСК")
+                        apr = annualize(rate, interval_hours)
+                        emoji = "🟢" if rate >= 0 else "🔴"
+                        line += (
+                            f"\n   {emoji} Последняя завершённая ставка: {rate * 100:+.4f}% "
+                            f"(годовых {apr:+.1f}%), выплата {settled_at}, "
+                            f"интервал {interval_hours:g}ч"
+                        )
+                        line += "\n   ℹ️ Это историческая ставка, не прогноз следующей выплаты."
+                        any_rate = True
+                    elif settled_error is None:
+                        line += "\n   ⚠️ В истории OurBit за последние 7 дней нет завершённых выплат."
+                    lines.append(line)
+            continue
 
         # Цена входа/текущая — одним запросом на всю биржу (не по одному на
         # символ), тот же список позиций, что уже пришлось бы получать

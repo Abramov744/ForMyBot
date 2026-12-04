@@ -24,9 +24,16 @@ import gspread
 import requests
 
 
-OURBIT_FUTURES_BASE_URL = os.environ.get(
-    "OURBIT_FUTURES_BASE_URL", "https://contract.ourbit.com",
-).rstrip("/")
+_OURBIT_FUTURES_BASE_URL_OVERRIDE = os.environ.get("OURBIT_FUTURES_BASE_URL", "").strip().rstrip("/")
+# The official OurBit V3 Postman environment sets api_url to api.ourbit.com.
+# The V1 contract collection leaves api_url blank and hard-codes
+# contract.ourbit.com for some endpoints. Try the documented API host first,
+# then the legacy contract host; deployments can override this with the env var.
+OURBIT_FUTURES_BASE_URLS = tuple(dict.fromkeys(
+    [_OURBIT_FUTURES_BASE_URL_OVERRIDE]
+    if _OURBIT_FUTURES_BASE_URL_OVERRIDE
+    else ["https://api.ourbit.com", "https://contract.ourbit.com"]
+))
 _SHEET_FIRST_ROW = 8
 _PAGE_SIZE = 20  # значение из официального примера OurBit Postman
 _MAX_HISTORY_PAGES = 500
@@ -42,6 +49,8 @@ _COL_OPEN_TIME = 2  # D
 _COL_CLOSE_TIME = 4 # F
 _COL_EXCHANGE2 = 13 # O
 _COL_SPOT_QTY = 21  # W
+_COL_SPOT_ENTRY_PRICE = 22  # X
+_COL_FUTURES_ENTRY_PRICE = 23  # Y
 
 
 def _proxies() -> dict | None:
@@ -58,11 +67,28 @@ def _proxies() -> dict | None:
 
 
 def _get_json(path: str, params: dict) -> dict:
-    response = requests.get(
-        f"{OURBIT_FUTURES_BASE_URL}{path}", params=params,
-        timeout=30, proxies=_proxies(),
-    )
-    response.raise_for_status()
+    errors = []
+    response = None
+    for base_url in OURBIT_FUTURES_BASE_URLS:
+        try:
+            response = requests.get(
+                f"{base_url}{path}", params=params,
+                timeout=30, proxies=_proxies(),
+            )
+            # A path missing on one API host may be available on the other.
+            if response.status_code in (404, 405) and base_url != OURBIT_FUTURES_BASE_URLS[-1]:
+                errors.append(f"{base_url}: HTTP {response.status_code}")
+                continue
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            errors.append(f"{base_url}: {type(exc).__name__}: {exc}")
+            if base_url == OURBIT_FUTURES_BASE_URLS[-1]:
+                raise RuntimeError(
+                    f"OurBit {path}: все API-хосты недоступны ({'; '.join(errors)})"
+                ) from None
+    if response is None:
+        raise RuntimeError(f"OurBit {path}: API-хосты не вернули ответ ({'; '.join(errors)})")
     data = response.json()
     if not isinstance(data, dict):
         raise RuntimeError(f"OurBit {path}: неожиданный формат ответа")
@@ -301,7 +327,7 @@ def _read_sheet_rows() -> list[list]:
     for attempt in range(3):
         try:
             return worksheet.get(
-                f"B{_SHEET_FIRST_ROW}:W", value_render_option="UNFORMATTED_VALUE",
+                f"B{_SHEET_FIRST_ROW}:Y", value_render_option="UNFORMATTED_VALUE",
             )
         except Exception as exc:
             last_error = exc
@@ -336,6 +362,22 @@ def _sheet_positions(open_only: bool, start_ms: int, end_ms: int) -> list[dict]:
         if qty <= 0:
             raise ValueError(f"OurBit: укажите объём хеджируемого спота в W{row_number}")
 
+        def optional_price(column: int, column_name: str) -> float | None:
+            raw_price = row[column] if len(row) > column else None
+            if raw_price in (None, ""):
+                return None
+            try:
+                price = float(raw_price)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"OurBit: некорректная цена в {column_name}{row_number}"
+                ) from None
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError(
+                    f"OurBit: некорректная цена в {column_name}{row_number}"
+                )
+            return price
+
         close_time_ms = None
         if status == "done":
             close_time_ms = _parse_sheet_time(row[_COL_CLOSE_TIME] if len(row) > _COL_CLOSE_TIME else None)
@@ -345,6 +387,8 @@ def _sheet_positions(open_only: bool, start_ms: int, end_ms: int) -> list[dict]:
             "row_number": row_number, "coin": coin, "symbol": symbol,
             "qty": qty, "open_time_ms": open_time_ms,
             "close_time_ms": close_time_ms,
+            "spot_entry_price": optional_price(_COL_SPOT_ENTRY_PRICE, "X"),
+            "futures_entry_price": optional_price(_COL_FUTURES_ENTRY_PRICE, "Y"),
         })
     return positions
 
@@ -364,9 +408,40 @@ def fetch_sheet_estimates(start_ms: int, end_ms: int, open_only: bool = False) -
     return result
 
 
-def fetch_open_position_estimates(lookback_days: int = 180) -> list[dict]:
+def fetch_open_sheet_positions() -> list[dict]:
+    """Возвращает активные позиции OurBit, введённые вручную в Google Sheet."""
     now_ms = int(time.time() * 1000)
-    return fetch_sheet_estimates(
-        now_ms - lookback_days * 24 * 60 * 60 * 1000,
-        now_ms, open_only=True,
+    return _sheet_positions(
+        open_only=True,
+        start_ms=now_ms - 180 * 24 * 60 * 60 * 1000,
+        end_ms=now_ms,
     )
+
+
+def fetch_latest_settled_rate(symbol: str) -> dict | None:
+    """Последняя завершённая ставка; это не прогноз следующего начисления."""
+    now_ms = int(time.time() * 1000)
+    records = fetch_funding_rates(
+        symbol, now_ms - 7 * 24 * 60 * 60 * 1000, now_ms,
+    )
+    return records[-1] if records else None
+
+
+def fetch_open_position_estimates(lookback_days: int = 180) -> tuple[list[dict], list[dict]]:
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - lookback_days * 24 * 60 * 60 * 1000
+    positions = _sheet_positions(True, start_ms, now_ms)
+    result = []
+    for position in positions:
+        records = estimate_short_funding(
+            position["symbol"], position["qty"], position["open_time_ms"],
+            None, start_ms, now_ms,
+        )
+        for record in records:
+            record.update({
+                "sheet_row": position["row_number"],
+                "qty": position["qty"],
+                "open_time_ms": position["open_time_ms"],
+            })
+        result.extend(records)
+    return result, positions
