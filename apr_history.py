@@ -41,7 +41,6 @@ def stablecoin_income(results: dict) -> tuple[float, str | None]:
         "kucoin": ("funding", "settleCurrency"),
         "dydx": ("payment", "asset"),
         "htx": ("payment", "asset"),
-        "ourbit": ("funding", "asset"),
     }
     total = 0.0
     failed = []

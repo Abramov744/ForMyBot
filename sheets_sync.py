@@ -31,9 +31,8 @@
 entry_price._base_asset — тем же кодом, что и автоподбор цен в
 калькуляторе, логика не дублируется заново.
 
-Для бирж с API позиций автоматизация работает по совпадению с текущим
-шортом. OurBit — исключение: текущий шорт API-ключом не читается, поэтому
-его P оценивается по публичным settlement и размеру из W таблицы. У остальных
+Автоматизация работает ТОЛЬКО для строк, где Биржа 2 — одна из 6,
+поддерживаемых ботом (Aster/Bybit/Lighter/Gate/KuCoin). У остальных
 бирж, которые встречаются в старых строках таблицы (paradex, edgex, apex,
 hyper и т.п.), бот не имеет API-доступа — такие строки скрипт просто
 пропускает, не трогая ячейку (как и было при ручном вводе).
@@ -122,7 +121,7 @@ from funding_report import (
 _EXACT_TIME_EXCHANGES = ("bybit", "kucoin", "dydx", "htx")
 # Биржи без точного времени — старт периода берётся по OPEN_POSITIONS_LOOKBACK_DAYS.
 _CONTINUOUS_EXCHANGES = ("aster", "lighter")
-SUPPORTED_EXCHANGES = _EXACT_TIME_EXCHANGES + _CONTINUOUS_EXCHANGES + ("gate", "ourbit")
+SUPPORTED_EXCHANGES = _EXACT_TIME_EXCHANGES + _CONTINUOUS_EXCHANGES + ("gate",)
 
 # Данные начинаются с этой строки (см. структуру таблицы: строки 1-7 —
 # инструкции/заголовки/шапка). Верхняя граница диапазона не задаётся —
@@ -328,63 +327,27 @@ def sync_once(secrets: dict) -> None:
 
     open_symbol_index = build_open_symbol_index(secrets)
 
-    # UNFORMATTED_VALUE возвращает дату D и объём W в числовом виде, нужном
-    # резервной оценке OurBit; текстовые B/C/O остаются обычными строками.
-    rows = _with_sheets_retry(
-        ws.get, f"B{_FIRST_DATA_ROW}:W", value_render_option="UNFORMATTED_VALUE",
-    )
-
-    ourbit_funding_by_row: dict[int, float] = {}
-    ourbit_funding_error = None
-    has_active_ourbit = any(
-        len(row) > _COL_EXCHANGE2
-        and str(row[_COL_STATUS] if len(row) > _COL_STATUS else "").strip().lower() == "active"
-        and str(row[_COL_EXCHANGE2]).strip().lower() == "ourbit"
-        for row in rows
-    )
-    if has_active_ourbit:
-        try:
-            import ourbit_funding_estimate
-            now_ms = int(time.time() * 1000)
-            estimates = ourbit_funding_estimate.fetch_sheet_estimates(
-                now_ms - OPEN_POSITIONS_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
-                now_ms, open_only=True,
-            )
-            for record in estimates:
-                row_number = int(record["sheet_row"])
-                ourbit_funding_by_row[row_number] = (
-                    ourbit_funding_by_row.get(row_number, 0.0) + float(record["funding"])
-                )
-        except Exception as e:
-            ourbit_funding_error = str(e)
+    rows = _with_sheets_retry(ws.get, f"B{_FIRST_DATA_ROW}:O")  # открытый диапазон — до конца листа
 
     updates = []
     skipped = []
     for offset, row in enumerate(rows):
         row_number = _FIRST_DATA_ROW + offset
 
-        coin = str(row[_COL_COIN]).strip() if len(row) > _COL_COIN and row[_COL_COIN] is not None else ""
+        coin = row[_COL_COIN].strip() if len(row) > _COL_COIN and row[_COL_COIN] else ""
         if not coin:
             continue  # пустая строка-заготовка без данных — не трогаем
 
-        status = str(row[_COL_STATUS]).strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] is not None else ""
+        status = row[_COL_STATUS].strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] else ""
         if status != "active":
             continue  # закрытые позиции не трогаем — там уже финальное значение
 
         exchange_raw = (
-            str(row[_COL_EXCHANGE2]).strip().lower()
-            if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] is not None else ""
+            row[_COL_EXCHANGE2].strip().lower()
+            if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
         )
         if exchange_raw not in SUPPORTED_EXCHANGES:
             skipped.append((row_number, coin, exchange_raw, "биржа не поддерживается ботом"))
-            continue
-
-        if exchange_raw == "ourbit":
-            if ourbit_funding_error:
-                skipped.append((row_number, coin, exchange_raw, f"ошибка оценки funding: {ourbit_funding_error}"))
-                continue
-            value = ourbit_funding_by_row.get(row_number, 0.0)
-            updates.append({"range": f"P{row_number}", "values": [[round(value, 4)]]})
             continue
 
         coin_base = _extract_coin_base(coin)
@@ -481,7 +444,7 @@ def record_position_close(
         status = row[_COL_STATUS].strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] else ""
         if status != "active":
             continue
-        exchange_raw = str(row[_COL_EXCHANGE2]).strip().lower() if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] is not None else ""
+        exchange_raw = row[_COL_EXCHANGE2].strip().lower() if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
         if exchange_raw != exchange:
             continue
         if _extract_coin_base(coin) == target_base:
