@@ -24,9 +24,16 @@ import gspread
 import requests
 
 
-OURBIT_FUTURES_BASE_URL = os.environ.get(
-    "OURBIT_FUTURES_BASE_URL", "https://contract.ourbit.com",
-).rstrip("/")
+_OURBIT_FUTURES_BASE_URL_OVERRIDE = os.environ.get("OURBIT_FUTURES_BASE_URL", "").strip().rstrip("/")
+# The official OurBit V3 Postman environment sets api_url to api.ourbit.com.
+# The V1 contract collection leaves api_url blank and hard-codes
+# contract.ourbit.com for some endpoints. Try the documented API host first,
+# then the legacy contract host; deployments can override this with the env var.
+OURBIT_FUTURES_BASE_URLS = tuple(dict.fromkeys(
+    [_OURBIT_FUTURES_BASE_URL_OVERRIDE]
+    if _OURBIT_FUTURES_BASE_URL_OVERRIDE
+    else ["https://api.ourbit.com", "https://contract.ourbit.com"]
+))
 _SHEET_FIRST_ROW = 8
 _PAGE_SIZE = 20  # значение из официального примера OurBit Postman
 _MAX_HISTORY_PAGES = 500
@@ -58,11 +65,28 @@ def _proxies() -> dict | None:
 
 
 def _get_json(path: str, params: dict) -> dict:
-    response = requests.get(
-        f"{OURBIT_FUTURES_BASE_URL}{path}", params=params,
-        timeout=30, proxies=_proxies(),
-    )
-    response.raise_for_status()
+    errors = []
+    response = None
+    for base_url in OURBIT_FUTURES_BASE_URLS:
+        try:
+            response = requests.get(
+                f"{base_url}{path}", params=params,
+                timeout=30, proxies=_proxies(),
+            )
+            # A path missing on one API host may be available on the other.
+            if response.status_code in (404, 405) and base_url != OURBIT_FUTURES_BASE_URLS[-1]:
+                errors.append(f"{base_url}: HTTP {response.status_code}")
+                continue
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            errors.append(f"{base_url}: {type(exc).__name__}: {exc}")
+            if base_url == OURBIT_FUTURES_BASE_URLS[-1]:
+                raise RuntimeError(
+                    f"OurBit {path}: все API-хосты недоступны ({'; '.join(errors)})"
+                ) from None
+    if response is None:
+        raise RuntimeError(f"OurBit {path}: API-хосты не вернули ответ ({'; '.join(errors)})")
     data = response.json()
     if not isinstance(data, dict):
         raise RuntimeError(f"OurBit {path}: неожиданный формат ответа")
