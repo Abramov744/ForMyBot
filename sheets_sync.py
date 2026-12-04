@@ -363,17 +363,17 @@ def sync_once(secrets: dict) -> None:
     for offset, row in enumerate(rows):
         row_number = _FIRST_DATA_ROW + offset
 
-        coin = row[_COL_COIN].strip() if len(row) > _COL_COIN and row[_COL_COIN] else ""
+        coin = str(row[_COL_COIN]).strip() if len(row) > _COL_COIN and row[_COL_COIN] is not None else ""
         if not coin:
             continue  # пустая строка-заготовка без данных — не трогаем
 
-        status = row[_COL_STATUS].strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] else ""
+        status = str(row[_COL_STATUS]).strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] is not None else ""
         if status != "active":
             continue  # закрытые позиции не трогаем — там уже финальное значение
 
         exchange_raw = (
-            row[_COL_EXCHANGE2].strip().lower()
-            if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
+            str(row[_COL_EXCHANGE2]).strip().lower()
+            if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] is not None else ""
         )
         if exchange_raw not in SUPPORTED_EXCHANGES:
             skipped.append((row_number, coin, exchange_raw, "биржа не поддерживается ботом"))
@@ -475,13 +475,16 @@ def record_position_close(
     matches = []
     for offset, row in enumerate(rows):
         row_number = _FIRST_DATA_ROW + offset
-        coin = row[_COL_COIN].strip() if len(row) > _COL_COIN and row[_COL_COIN] else ""
+        coin = str(row[_COL_COIN]).strip() if len(row) > _COL_COIN and row[_COL_COIN] is not None else ""
         if not coin:
             continue
-        status = row[_COL_STATUS].strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] else ""
+        status = str(row[_COL_STATUS]).strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] is not None else ""
         if status != "active":
             continue
-        exchange_raw = row[_COL_EXCHANGE2].strip().lower() if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
+        exchange_raw = (
+            str(row[_COL_EXCHANGE2]).strip().lower()
+            if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] is not None else ""
+        )
         if exchange_raw != exchange:
             continue
         if _extract_coin_base(coin) == target_base:
