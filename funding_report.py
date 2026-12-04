@@ -1724,6 +1724,18 @@ def fetch_all(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols=None) ->
             print(f"[HTX] Ошибка: {e}")
             results["htx"] = (None, str(e))
 
+    # OurBit: приватный funding ledger недоступен через подтверждённую
+    # API-key схему, поэтому используем отдельную оценку по публичным
+    # settled rates/fair-price и размерам из Google Sheet.
+    if "ourbit_api_key" in secrets:
+        try:
+            import ourbit_funding_estimate
+            records = ourbit_funding_estimate.fetch_sheet_estimates(start_ms, end_ms)
+            results["ourbit"] = (records, None)
+        except Exception as e:
+            print(f"[OurBit/estimate] Ошибка: {e}")
+            results["ourbit"] = (None, str(e))
+
     return results
 
 
@@ -1973,6 +1985,15 @@ def fetch_all_windowed(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols
         except Exception as e:
             print(f"[HTX] Ошибка: {e}")
             results["htx"] = (None, str(e))
+
+    if "ourbit_api_key" in secrets:
+        try:
+            import ourbit_funding_estimate
+            records = ourbit_funding_estimate.fetch_sheet_estimates(start_ms, end_ms)
+            results["ourbit"] = (records, None)
+        except Exception as e:
+            print(f"[OurBit/estimate] Ошибка: {e}")
+            results["ourbit"] = (None, str(e))
 
     return results, warnings
 
@@ -2299,6 +2320,14 @@ def fetch_all_time_open_positions(secrets: dict) -> dict:
             print(f"[dYdX/positions] Ошибка: {e}")
             results["dydx"] = (None, str(e))
 
+    if "ourbit_api_key" in secrets:
+        try:
+            import ourbit_funding_estimate
+            results["ourbit"] = (ourbit_funding_estimate.fetch_open_position_estimates(), None)
+        except Exception as e:
+            print(f"[OurBit/positions estimate] Ошибка: {e}")
+            results["ourbit"] = (None, str(e))
+
     return results
 
 
@@ -2319,6 +2348,7 @@ def build_open_positions_report(results: dict) -> str:
         "gate":    ("Gate",    "change",  "symbol", "asset"),
         "kucoin":  ("KuCoin",  "funding", "symbol", "settleCurrency"),
         "dydx":    ("dYdX",    "payment", "symbol", "asset"),
+        "ourbit":  ("OurBit (оценка)", "funding", "symbol", "asset"),
     }
 
     all_totals: dict = defaultdict(float)
@@ -2401,7 +2431,8 @@ def build_report(start_ms: int, end_ms: int,
                  gate_records: list | None = None, gate_error: str | None = None,
                  kucoin_records: list | None = None, kucoin_error: str | None = None,
                  dydx_records: list | None = None, dydx_error: str | None = None,
-                 htx_records: list | None = None, htx_error: str | None = None) -> str:
+                 htx_records: list | None = None, htx_error: str | None = None,
+                 ourbit_records: list | None = None, ourbit_error: str | None = None) -> str:
 
     header = [
         "📊 Отчёт по funding fee",
@@ -2476,15 +2507,26 @@ def build_report(start_ms: int, end_ms: int,
         )
         combined.extend(htx_lines)
 
+    # OurBit — расчётное значение по публичной истории funding и fair price,
+    # а не фактическая запись аккаунта (см. заголовок раздела).
+    ourbit_totals: dict = {}
+    if ourbit_records is not None or ourbit_error is not None:
+        combined.append("")
+        ourbit_lines, ourbit_totals = _section_lines(
+            "OurBit (оценка)", ourbit_records, ourbit_error,
+            income_field="funding", symbol_field="symbol", asset_field="asset",
+        )
+        combined.extend(ourbit_lines)
+
     # Итог по всем биржам
     if (bybit_totals or aster_totals or lighter_totals or gate_totals
-            or kucoin_totals or dydx_totals or htx_totals):
+            or kucoin_totals or dydx_totals or htx_totals or ourbit_totals):
         combined.append("")
         combined.append("💰 Итого по всем биржам:")
         all_assets: set = (
             set(aster_totals) | set(bybit_totals) | set(lighter_totals)
             | set(gate_totals) | set(gate_totals) | set(kucoin_totals) | set(dydx_totals)
-            | set(htx_totals)
+            | set(htx_totals) | set(ourbit_totals)
         )
         for asset in sorted(all_assets):
             total = (
@@ -2495,6 +2537,7 @@ def build_report(start_ms: int, end_ms: int,
                 + kucoin_totals.get(asset, 0.0)
                 + dydx_totals.get(asset, 0.0)
                 + htx_totals.get(asset, 0.0)
+                + ourbit_totals.get(asset, 0.0)
             )
             emoji = "🟢" if total >= 0 else "🔴"
             combined.append(f"  {emoji} {asset}: {total:+.4f}")
@@ -2557,6 +2600,7 @@ def main():
         *results.get("kucoin",  (None, None)),
         *results.get("dydx",    (None, None)),
         *results.get("htx",     (None, None)),
+        *results.get("ourbit",  (None, None)),
     )
 
     send_telegram_broadcast(secrets["telegram_token"], secrets["telegram_chat_ids"], message)

@@ -376,6 +376,7 @@ def send_report_for_period(
             *results.get("kucoin",  (None, None)),
             *results.get("dydx",    (None, None)),
             *results.get("htx",     (None, None)),
+            *results.get("ourbit",  (None, None)),
         )
         if include_return_metrics:
             report = _append_daily_return_metrics(report, results)
@@ -452,6 +453,7 @@ def send_period_report(secrets: dict, chat_id: str, start_ms: int, end_ms: int, 
             *results.get("kucoin",  (None, None)),
             *results.get("dydx",    (None, None)),
             *results.get("htx",     (None, None)),
+            *results.get("ourbit",  (None, None)),
         )
         if warnings:
             report += "\n\n" + "\n".join(warnings)

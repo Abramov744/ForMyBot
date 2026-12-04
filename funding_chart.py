@@ -102,7 +102,7 @@ from funding_alerts import (
 
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
-"gate": "Gate", "dydx": "dYdX",
+"gate": "Gate", "dydx": "dYdX", "ourbit": "OurBit (оценка)",
 }
 # Кислотная неоновая палитра — тёмный фон + свечение линий, см. build_positions_apr_chart.
 # Базовый цвет биржи — используется для ПЕРВОЙ (по алфавиту символа) открытой
@@ -340,6 +340,21 @@ def _collect_series(open_results: dict) -> dict:
                 if points:
                     series[("dydx", symbol)] = [(t, r, DYDX_FUNDING_INTERVAL_HOURS) for t, r in points]
 
+        elif exchange == "ourbit":
+            by_symbol: dict = defaultdict(list)
+            for record in records:
+                timestamp = record.get("time_ms")
+                rate = record.get("rate")
+                if timestamp is None or rate in (None, ""):
+                    continue
+                by_symbol[record.get("symbol", "UNKNOWN")].append(
+                    (int(timestamp), float(rate), float(record.get("interval_hours") or 8))
+                )
+            for symbol, points in by_symbol.items():
+                points = [point for point in points if point[0] >= cutoff_ms]
+                if points:
+                    series[("ourbit", symbol)] = sorted(points)
+
         elif exchange in ("aster", "gate"):
             time_field = {"aster": "time", "gate": "time"}[exchange]
             time_in_seconds = exchange == "gate"
@@ -554,6 +569,7 @@ _PERIOD_INCOME_FIELDS = {
     "lighter": ("change",  "timestamp",        "s"),
     "gate":    ("change",  "time",             "s"),
     "kucoin":  ("funding", "timePoint",        "ms"),
+    "ourbit":  ("funding", "time_ms",          "ms"),
 }
 
 PROFIT_COLOR = "#39ff14"      # прибыльный день / рост накопительного итога — цвет "плюс", не привязан к конкретной бирже (просто переиспользован кислотный зелёный из EXCHANGE_COLORS)
