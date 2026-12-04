@@ -12,7 +12,10 @@
   5) фоново, та же опциональность — почасовое отслеживание НОВЫХ открытых
      шорт-позиций по всем 6 биржам и автозапись новой строки (монета в B,
      время открытия в D, биржа в O), когда на споте нашлась встречная
-     покупка того же объёма (short_position_tracker.py).
+     покупка того же объёма (short_position_tracker.py);
+  6) если подключён OurBit и Google Sheet — приватный Spot WebSocket ловит
+     исполнения покупок и записывает их для последующей оценки funding
+     (ourbit_spot_tracker.py).
 
 Раньше (см. bot_worker.py) сервис на Railway был "worker" — процесс без
 входящего HTTP и без публичного адреса. Теперь нужен и публичный веб —
@@ -67,6 +70,7 @@ from liquidation_alerts import liquidation_alert_loop
 from margin_alerts import margin_alert_loop
 from sheets_sync import sheet_sync_loop
 from short_position_tracker import short_position_check_loop
+from ourbit_spot_tracker import ourbit_spot_check_loop
 from apr_history import daily_apr_loop
 from sltp_alerts import sltp_alert_loop
 
@@ -740,6 +744,8 @@ def main():
         # обновление funding в P у уже существующих активных строк), см.
         # докстринг short_position_tracker.py.
         threading.Thread(target=short_position_check_loop, args=(secrets,), daemon=True, name="short-position-tracker").start()
+        if "ourbit_api_key" in secrets:
+            threading.Thread(target=ourbit_spot_check_loop, args=(secrets,), daemon=True, name="ourbit-spot-tracker").start()
     else:
         print("[app] GOOGLE_SHEET_ID/GOOGLE_SERVICE_ACCOUNT_JSON не заданы — "
               "синхронизация с Google Sheet и отслеживание новых шорт-позиций отключены.", flush=True)
