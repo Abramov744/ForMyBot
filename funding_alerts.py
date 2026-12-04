@@ -66,6 +66,8 @@ APR = ставка_за_выплату × (24 / интервал_в_часах) 
 import os
 import time
 from datetime import datetime, timezone, timedelta
+from math import isfinite
+from urllib.parse import quote
 
 import requests
 
@@ -80,7 +82,10 @@ from liquidation_alerts import (
     _dydx_liquidation_positions,
     _htx_liquidation_positions,
 )
+from sheets_sync import read_active_sheet_pairs
 from funding_report import (
+    OURBIT_FUTURES_BASE_URL,
+    _get_ourbit_proxies,
     MSK,
     load_secrets,
     send_telegram_broadcast,
@@ -119,7 +124,7 @@ FUNDING_ALERT_THRESHOLD = float(os.environ.get("FUNDING_ALERT_THRESHOLD", "0.0")
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
 "gate": "Gate", "kucoin": "KuCoin", "dydx": "dYdX",
-    "htx": "HTX",
+    "htx": "HTX", "ourbit": "OurBit · позиции указаны в таблице",
 }
 
 # Дефолтный интервал выплат (часы), используется только если биржа не
@@ -423,6 +428,26 @@ def _fetch_htx_predicted_rate(symbol: str) -> tuple[float, int | None, float]:
     return float(d["funding_rate"]), next_ms, HTX_DEFAULT_FUNDING_INTERVAL_HOURS
 
 
+def _fetch_ourbit_predicted_rate(symbol: str) -> tuple[float, int, float]:
+    # Публичный эндпоинт сканера для интервала и времени расчёта также
+    # возвращает ставку текущего цикла и не требует API-ключа.
+    response = requests.get(
+        f"{OURBIT_FUTURES_BASE_URL}/api/v1/contract/funding_rate/{quote(symbol, safe='')}",
+        proxies=_get_ourbit_proxies(), timeout=10,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("success") is False:
+        raise ValueError(f"OurBit API: {payload.get('code')}")
+    data = payload["data"]
+    rate = float(data["fundingRate"])
+    interval_hours = float(data["collectCycle"])
+    next_ms = int(data["nextSettleTime"])
+    if not isfinite(rate) or not isfinite(interval_hours) or interval_hours <= 0 or next_ms <= 0:
+        raise ValueError("OurBit вернула некорректные данные о funding")
+    return rate, next_ms, interval_hours
+
+
 _PREDICTED_RATE_FETCHERS = {
     "aster": _fetch_aster_predicted_rate,
     "bybit": _fetch_bybit_predicted_rate,
@@ -430,6 +455,7 @@ _PREDICTED_RATE_FETCHERS = {
     "lighter": _fetch_lighter_predicted_rate,
     "kucoin": _fetch_kucoin_predicted_rate,
     "htx": _fetch_htx_predicted_rate,
+    "ourbit": _fetch_ourbit_predicted_rate,
     # "dydx" добавлен НИЖЕ в файле (_fetch_dydx_predicted_rate определена
     # значительно позже, рядом с остальными dYdX-функциями — см. её
     # регистрацию сразу после определения, иначе NameError при импорте).
@@ -469,6 +495,23 @@ def _fmt_next_time(next_ms: int | None) -> str:
     return dt_msk.strftime("%Y-%m-%d %H:%M МСК")
 
 
+def _get_funding_positions(secrets: dict) -> tuple[dict, set]:
+    """Дополняет позиции для мониторинга funding активными строками OurBit."""
+    positions, failed = get_open_positions(secrets)
+    if not (os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
+        return positions, failed
+
+    try:
+        symbols = sorted({f"{coin}_USDT" for exchange, coin in read_active_sheet_pairs()
+                          if exchange == "ourbit" and coin})
+    except Exception as error:
+        print(f"[funding/ourbit] Не удалось прочитать активные строки ({type(error).__name__})", flush=True)
+        return positions, failed | {"ourbit"}
+    if symbols:
+        positions = {**positions, "ourbit": symbols}
+    return positions, failed
+
+
 def check_funding_alerts(secrets: dict, state: dict) -> None:
     """
     Один проход проверки: обновляет state на месте, шлёт алерты в Telegram
@@ -477,7 +520,7 @@ def check_funding_alerts(secrets: dict, state: dict) -> None:
     token = secrets["telegram_token"]
     chat_ids = secrets["telegram_chat_ids"]
 
-    open_positions, failed_exchanges = get_open_positions(secrets)
+    open_positions, failed_exchanges = _get_funding_positions(secrets)
     seen_keys = set()
 
     for exchange, symbols in open_positions.items():
@@ -876,7 +919,7 @@ def build_predicted_rates_report(secrets: dict) -> str:
     копируются заново.
     """
     lines = ["🔮 Прогнозная ставка funding по открытым позициям (на следующую выплату)"]
-    open_positions, failed_exchanges = get_open_positions(secrets)
+    open_positions, failed_exchanges = _get_funding_positions(secrets)
 
     if failed_exchanges:
         labels = ", ".join(EXCHANGE_LABELS.get(ex, ex) for ex in sorted(failed_exchanges))

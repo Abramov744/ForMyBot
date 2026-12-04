@@ -1598,6 +1598,7 @@ def _bingx_signed_get(path: str, params: dict, api_key: str, api_secret: str) ->
 # именно с неверным заголовком; текущая реализация использует правильный.
 
 OURBIT_BASE_URL = "https://api.ourbit.com"
+OURBIT_FUTURES_BASE_URL = "https://futures.ourbit.com"
 
 
 def _get_ourbit_proxies() -> dict | None:

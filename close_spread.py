@@ -6,25 +6,18 @@ from datetime import datetime, timedelta
 from math import isfinite
 
 import requests
-from gspread.utils import ValueRenderOption
 
 from entry_price import _base_asset, _fetch_gate_contract_multiplier, _fetch_htx_contract_size
 from funding_report import (
     BINGX_BASE_URL, DYDX_INDEXER_BASE_URL, HTX_BASE_URL, LIGHTER_BASE_URL,
-    OURBIT_BASE_URL, _get_bingx_proxies, _get_dydx_proxies, _get_gate_proxies,
+    OURBIT_BASE_URL, OURBIT_FUTURES_BASE_URL, _get_bingx_proxies, _get_dydx_proxies, _get_gate_proxies,
     _get_htx_proxies, _get_kucoin_proxies, _get_ourbit_proxies, _get_proxies,
     MSK, fetch_lighter_markets, send_telegram_broadcast,
 )
-from sheets_sync import (
-    _COL_COIN, _COL_EXCHANGE2, _COL_STATUS, _FIRST_DATA_ROW,
-    _extract_coin_base, _open_worksheet, _with_sheets_retry,
-)
+from sheets_sync import read_active_sheet_pairs
 from short_position_tracker import _OPEN_SHORTS_FETCHERS
 
-_COL_SPOT_EXCHANGE = 11  # M, считая от B
-_COL_COIN_QTY = 21  # W, считая от B
 _ALERT_THRESHOLD_PCT = 0.0
-_OURBIT_FUTURES_URL = "https://futures.ourbit.com"
 
 
 def _get(url, params=None, proxies=None):
@@ -70,7 +63,7 @@ def _spot_bids(exchange, coin):
 
 def _short_asks(exchange, symbol):
     if exchange == "ourbit":
-        book = _get(f"{_OURBIT_FUTURES_URL}/api/v1/contract/depth/{symbol}",
+        book = _get(f"{OURBIT_FUTURES_BASE_URL}/api/v1/contract/depth/{symbol}",
                     {"limit": 100}, _get_ourbit_proxies())
         return book["data"]["asks"]
     if exchange == "aster":
@@ -106,7 +99,7 @@ def _short_book_unit(exchange, symbol):
     elif exchange == "htx":
         multiplier = _fetch_htx_contract_size(symbol, strict=True)
     elif exchange == "ourbit":
-        data = _get(f"{_OURBIT_FUTURES_URL}/api/v1/contract/detail", proxies=_get_ourbit_proxies())
+        data = _get(f"{OURBIT_FUTURES_BASE_URL}/api/v1/contract/detail", proxies=_get_ourbit_proxies())
         contract = next((item for item in data["data"] if item.get("symbol") == symbol), None)
         if contract is None:
             raise ValueError(f"Контракт OurBit {symbol} не найден")
@@ -158,27 +151,8 @@ def _spread_at_100_usdt(bids, asks, position_qty, coins_per_unit):
     return _vwap(bids, coin_qty) * coin_qty - 100.0
 
 
-def _active_pairs():
-    worksheet = _with_sheets_retry(_open_worksheet)
-    rows = _with_sheets_retry(worksheet.get, f"B{_FIRST_DATA_ROW}:W",
-                             value_render_option=ValueRenderOption.unformatted)
-    pairs = defaultdict(list)
-    for number, row in enumerate(rows, _FIRST_DATA_ROW):
-        fields = row + [None] * (_COL_COIN_QTY + 1 - len(row))
-        coin, status, spot, future, qty = (fields[index] for index in (
-            _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2, _COL_COIN_QTY,
-        ))
-        if coin and str(status).strip().lower() == "active":
-            exchange = str(future or "").strip().lower()
-            if exchange in ("aurbit", "orbit"):
-                exchange = "ourbit"
-            key = (exchange, _extract_coin_base(str(coin)))
-            pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty))
-    return pairs
-
-
 def build_close_spread_report(secrets, *, min_spread=None):
-    pairs = _active_pairs()
+    pairs = read_active_sheet_pairs()
     lines = []
     alerts = []
     pending = []

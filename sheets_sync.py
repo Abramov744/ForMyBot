@@ -93,8 +93,10 @@ import math
 import os
 import re
 import time
+from collections import defaultdict
 
 import gspread
+from gspread.utils import ValueRenderOption
 
 from calculator import fetch_funding_history, sum_by_asset
 from entry_price import _base_asset
@@ -132,6 +134,8 @@ _FIRST_DATA_ROW = 8
 # Смещения столбцов внутри читаемого диапазона B{row}:O{row} (0 = B, ...).
 _COL_COIN = 0        # B — монета
 _COL_STATUS = 1      # C — статус (active/done/пусто)
+_COL_SPOT_EXCHANGE = 11  # M — спот-биржа
+_COL_COIN_QTY = 21  # W — объём спота в монетах
 _COL_EXCHANGE2 = 13  # O — Биржа 2
 
 # Ячейка, откуда берётся "снимок" текущего времени при закрытии позиции —
@@ -191,6 +195,26 @@ def _with_sheets_retry(fn, *args, **kwargs):
                 )
                 time.sleep(_SHEETS_RETRY_DELAY_S)
     raise last_error
+
+
+def read_active_sheet_pairs():
+    """Активные строки, сгруппированные по бирже шорта и монете."""
+    worksheet = _with_sheets_retry(_open_worksheet)
+    rows = _with_sheets_retry(worksheet.get, f"B{_FIRST_DATA_ROW}:W",
+                             value_render_option=ValueRenderOption.unformatted)
+    pairs = defaultdict(list)
+    for number, row in enumerate(rows, _FIRST_DATA_ROW):
+        fields = row + [None] * (_COL_COIN_QTY + 1 - len(row))
+        coin, status, spot, future, qty = (fields[index] for index in (
+            _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2, _COL_COIN_QTY,
+        ))
+        if coin and str(status).strip().lower() == "active":
+            exchange = str(future or "").strip().lower()
+            if exchange in ("aurbit", "orbit"):
+                exchange = "ourbit"
+            key = (exchange, _extract_coin_base(str(coin)))
+            pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty))
+    return pairs
 
 
 def build_open_symbol_index(secrets: dict) -> dict:
