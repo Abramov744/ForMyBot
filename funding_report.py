@@ -2402,7 +2402,8 @@ def build_report(start_ms: int, end_ms: int,
                  gate_records: list | None = None, gate_error: str | None = None,
                  kucoin_records: list | None = None, kucoin_error: str | None = None,
                  dydx_records: list | None = None, dydx_error: str | None = None,
-                 htx_records: list | None = None, htx_error: str | None = None) -> str:
+                 htx_records: list | None = None, htx_error: str | None = None,
+                 *, ourbit_records: list | None = None) -> str:
 
     header = [
         "📊 Отчёт по funding fee",
@@ -2477,15 +2478,24 @@ def build_report(start_ms: int, end_ms: int,
         )
         combined.extend(htx_lines)
 
+    ourbit_totals = {}
+    if ourbit_records is not None:
+        combined.append("")
+        ourbit_lines, ourbit_totals = _section_lines(
+            "OurBit (оценка)", ourbit_records, None, "income", "symbol", "asset",
+        )
+        combined.extend(ourbit_lines)
+
     # Итог по всем биржам
     if (bybit_totals or aster_totals or lighter_totals or gate_totals
-            or kucoin_totals or dydx_totals or htx_totals):
+            or kucoin_totals or dydx_totals or htx_totals or ourbit_totals):
         combined.append("")
-        combined.append("💰 Итого по всем биржам:")
+        combined.append("💰 Итого по всем биржам (с оценкой OurBit):"
+                        if ourbit_totals else "💰 Итого по всем биржам:")
         all_assets: set = (
             set(aster_totals) | set(bybit_totals) | set(lighter_totals)
             | set(gate_totals) | set(gate_totals) | set(kucoin_totals) | set(dydx_totals)
-            | set(htx_totals)
+            | set(htx_totals) | set(ourbit_totals)
         )
         for asset in sorted(all_assets):
             total = (
@@ -2496,6 +2506,7 @@ def build_report(start_ms: int, end_ms: int,
                 + kucoin_totals.get(asset, 0.0)
                 + dydx_totals.get(asset, 0.0)
                 + htx_totals.get(asset, 0.0)
+                + ourbit_totals.get(asset, 0.0)
             )
             emoji = "🟢" if total >= 0 else "🔴"
             combined.append(f"  {emoji} {asset}: {total:+.4f}")

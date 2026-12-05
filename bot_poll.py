@@ -55,6 +55,7 @@ from funding_report import (
 )
 import kucoin_symbol_history
 import apr_history
+from ourbit_daily_funding import estimate_daily_funding
 from close_spread import build_close_spread_report
 from funding_alerts import build_predicted_rates_report
 from funding_chart import (
@@ -349,8 +350,9 @@ def _append_daily_return_metrics(report: str, results: dict) -> str:
     except Exception as exc:
         print(f"Не удалось рассчитать доходность дневного отчёта: {exc}")
         return report + f"\n\n📐 ROI/APR не рассчитаны: {exc}"
+    income_note = ", с оценкой OurBit" if "ourbit" in results else ""
     return report + (
-        "\n\n📐 Доходность за вчера (USDT + USDC = 1:1):"
+        f"\n\n📐 Доходность за вчера (USDT + USDC = 1:1{income_note}):"
         f"\nМаржа из L4: {margin:,.2f} USDT"
         f"\nДоход: {income:+,.4f} USDT"
         f"\nROI: {roi:+.4f}%"
@@ -367,6 +369,9 @@ def send_report_for_period(
     try:
         kucoin_symbols = kucoin_symbol_history.load_known_symbols() if "kucoin_api_key" in secrets else set()
         results = fetch_all(secrets, start_ms, end_ms, kucoin_symbols=kucoin_symbols)
+        ourbit_records, ourbit_warnings = (None, [])
+        if include_return_metrics:
+            ourbit_records, ourbit_warnings = estimate_daily_funding(start_ms, end_ms)
         report = build_report(
             start_ms, end_ms,
             *results.get("aster",   (None, None)),
@@ -376,8 +381,14 @@ def send_report_for_period(
             *results.get("kucoin",  (None, None)),
             *results.get("dydx",    (None, None)),
             *results.get("htx",     (None, None)),
+            ourbit_records=ourbit_records,
         )
         if include_return_metrics:
+            if ourbit_records is not None:
+                results["ourbit"] = (ourbit_records, None)
+                report += "\n\nOurBit: ставки начислений × объём W × цена входа Y."
+            if ourbit_warnings:
+                report += "\n\n⚠️ " + "\n⚠️ ".join(ourbit_warnings)
             report = _append_daily_return_metrics(report, results)
         send_telegram(token, chat_id, report)
         print("Отправлен отчёт.")
