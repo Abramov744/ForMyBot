@@ -1,15 +1,17 @@
-"""Дневная оценка funding OurBit по сделкам из Google Sheets."""
+"""Оценка funding OurBit по сделкам из Google Sheets."""
 import os
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta
 from math import isfinite
+from urllib.parse import quote
 
 import requests
 from gspread.utils import ValueRenderOption
 
 from funding_report import MSK, OURBIT_FUTURES_BASE_URL, _get_ourbit_proxies
 from sheets_sync import (
-    _COL_COIN, _COL_COIN_QTY, _COL_EXCHANGE2, _COL_SHORT_ENTRY_PRICE,
+    _COL_COIN, _COL_COIN_QTY, _COL_EXCHANGE2,
     _COL_STATUS, _FIRST_DATA_ROW, _extract_coin_base, _open_worksheet, _with_sheets_retry,
 )
 
@@ -74,6 +76,44 @@ def _settlement_rates(symbol, start_ms, end_ms):
     return rates
 
 
+_FAIR_PRICE_INTERVAL_MS = 15 * 60 * 1000
+
+
+def _settlement_prices(symbol, timestamps):
+    """Цена открытия 15-минутной fair-price свечи на момент выплаты."""
+    if not timestamps:
+        return {}
+    interval = _FAIR_PRICE_INTERVAL_MS
+    cursor = min(timestamps) // interval * interval
+    last = max(timestamps)
+    points = {}
+    while cursor <= last:
+        end = min(cursor + 899 * interval, last)
+        response = requests.get(
+            f"{OURBIT_FUTURES_BASE_URL}/api/v1/contract/kline/fair_price/{quote(symbol, safe='')}",
+            params={"interval": "Min15", "start": cursor // 1000, "end": (end + interval) // 1000},
+            timeout=10, proxies=_get_ourbit_proxies(),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("success") is False:
+            raise ValueError(f"OurBit fair price API: {payload.get('code')}")
+        data = payload["data"]
+        for timestamp, raw_price in zip(data["time"], data["open"]):
+            timestamp, price = int(timestamp), float(raw_price)
+            if isfinite(price) and price > 0:
+                points[timestamp * 1000 if timestamp < 10**12 else timestamp] = price
+        cursor = end + interval
+
+    timed = sorted(points)
+    prices = {}
+    for timestamp in timestamps:
+        index = bisect_right(timed, timestamp) - 1
+        if index >= 0 and timestamp - timed[index] < interval:
+            prices[timestamp] = points[timed[index]]
+    return prices
+
+
 def estimate_daily_funding(start_ms, end_ms):
     """Возвращает записи оценки и предупреждения по неполным данным."""
     if not (os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
@@ -86,6 +126,12 @@ def estimate_daily_funding(start_ms, end_ms):
         print(f"[report/ourbit] Ошибка чтения таблицы ({type(error).__name__})", flush=True)
         return None, ["OurBit: не удалось прочитать таблицу сделок."]
 
+    records, warnings = estimate_funding_by_row(rows, end_ms, start_ms=start_ms)
+    return list(records.values()) or None, warnings
+
+
+def estimate_funding_by_row(rows, end_ms, *, start_ms=None):
+    """Считает funding по каждой строке. Без start_ms берёт только активные сделки."""
     positions = defaultdict(list)
     warnings = []
     for number, row in enumerate(rows, _FIRST_DATA_ROW):
@@ -96,36 +142,43 @@ def estimate_daily_funding(start_ms, end_ms):
         coin = _extract_coin_base(str(row[_COL_COIN] or ""))
         if exchange not in ("ourbit", "aurbit", "orbit") or status not in ("active", "done") or not coin:
             continue
+        if start_ms is None and status != "active":
+            continue
         try:
             opened = _sheet_time_ms(row[2])  # D — открытие
             closed = _sheet_time_ms(row[4]) if status == "done" else end_ms  # F — закрытие
-            if max(opened, start_ms) >= min(closed, end_ms):
+            accrual_start = opened if start_ms is None else max(opened, start_ms)
+            accrual_end = min(closed, end_ms)
+            if accrual_start >= accrual_end:
                 continue
             qty = float(row[_COL_COIN_QTY])
-            entry = float(row[_COL_SHORT_ENTRY_PRICE])
-            notional = qty * entry
-            if not all(isfinite(value) and value > 0 for value in (qty, entry, notional)):
+            if not isfinite(qty) or qty <= 0:
                 raise ValueError
         except (IndexError, TypeError, ValueError, OverflowError):
-            warnings.append(f"OurBit, строка {number} ({coin}): проверьте даты D/F, объём W и цену входа Y.")
+            warnings.append(f"OurBit, строка {number} ({coin}): проверьте даты D/F и объём W.")
             continue
-        positions[f"{coin}_USDT"].append((opened, closed, notional))
+        positions[f"{coin}_USDT"].append((number, accrual_start, accrual_end, qty))
 
-    records = []
-    successful = False
+    records = {}
     for symbol, trades in positions.items():
         try:
-            rates = _settlement_rates(symbol, start_ms, end_ms)
+            rates = _settlement_rates(symbol, min(trade[1] for trade in trades), end_ms)
         except Exception as error:
-            print(f"[report/ourbit/{symbol}] Ошибка истории funding ({type(error).__name__})", flush=True)
+            print(f"[funding/ourbit/{symbol}] Ошибка истории funding ({type(error).__name__})", flush=True)
             warnings.append(f"OurBit, {symbol}: история ставок недоступна.")
             continue
-        successful = True
-        income = sum(
-            notional * rate
-            for opened, closed, notional in trades
-            for timestamp, rate in rates.items()
-            if opened <= timestamp < closed
-        )
-        records.append({"symbol": symbol, "income": income, "asset": "USDT"})
-    return records if successful else None, warnings
+        timestamps = {timestamp for timestamp in rates if rates[timestamp]
+                      and any(opened <= timestamp < closed for _, opened, closed, _ in trades)}
+        try:
+            prices = _settlement_prices(symbol, timestamps)
+        except Exception as error:
+            print(f"[funding/ourbit/{symbol}] Ошибка истории fair price ({type(error).__name__})", flush=True)
+            prices = {}
+        for number, opened, closed, qty in trades:
+            settlements = [timestamp for timestamp in timestamps if opened <= timestamp < closed]
+            if any(timestamp not in prices for timestamp in settlements):
+                warnings.append(f"OurBit, строка {number} ({symbol}): нет расчётной цены на момент начисления.")
+                continue
+            income = sum(qty * prices[timestamp] * rates[timestamp] for timestamp in settlements)
+            records[number] = {"symbol": symbol, "income": income, "asset": "USDT"}
+    return records, warnings

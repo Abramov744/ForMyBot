@@ -349,29 +349,38 @@ def compute_funding_total(secrets: dict, exchange: str, symbol: str, open_time_m
 
 
 def sync_once(secrets: dict) -> None:
+    # Импорт здесь: оценка OurBit переиспользует чтение и индексы Sheets.
+    from ourbit_daily_funding import estimate_funding_by_row
+
     ws = _with_sheets_retry(_open_worksheet)
 
     open_symbol_index = build_open_symbol_index(secrets)
 
-    rows = _with_sheets_retry(ws.get, f"B{_FIRST_DATA_ROW}:O")  # открытый диапазон — до конца листа
-
-    updates = []
+    rows = _with_sheets_retry(ws.get, f"B{_FIRST_DATA_ROW}:Y",
+                             value_render_option=ValueRenderOption.unformatted)
+    ourbit_records, ourbit_warnings = estimate_funding_by_row(rows, int(time.time() * 1000))
+    updates = [{"range": f"P{number}", "values": [[round(record["income"], 4)]]}
+               for number, record in ourbit_records.items()]
+    for warning in ourbit_warnings:
+        print(f"[sheets_sync/ourbit] {warning}", flush=True)
     skipped = []
     for offset, row in enumerate(rows):
         row_number = _FIRST_DATA_ROW + offset
 
-        coin = row[_COL_COIN].strip() if len(row) > _COL_COIN and row[_COL_COIN] else ""
+        coin = str(row[_COL_COIN]).strip() if len(row) > _COL_COIN and row[_COL_COIN] else ""
         if not coin:
             continue  # пустая строка-заготовка без данных — не трогаем
 
-        status = row[_COL_STATUS].strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] else ""
+        status = str(row[_COL_STATUS]).strip().lower() if len(row) > _COL_STATUS and row[_COL_STATUS] else ""
         if status != "active":
             continue  # закрытые позиции не трогаем — там уже финальное значение
 
         exchange_raw = (
-            row[_COL_EXCHANGE2].strip().lower()
+            str(row[_COL_EXCHANGE2]).strip().lower()
             if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
         )
+        if exchange_raw in ("ourbit", "aurbit", "orbit"):
+            continue  # Публичная оценка OurBit уже рассчитана по строке выше.
         if exchange_raw not in SUPPORTED_EXCHANGES:
             skipped.append((row_number, coin, exchange_raw, "биржа не поддерживается ботом"))
             continue

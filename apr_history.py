@@ -10,6 +10,7 @@ import gspread
 
 import kucoin_symbol_history
 from funding_report import MSK, fetch_all
+from ourbit_daily_funding import estimate_daily_funding
 from sheets_sync import _with_sheets_retry
 
 _APR_SHEET_TAB = "apr_history"
@@ -113,6 +114,19 @@ def record_daily_apr(
     return True
 
 
+def fetch_daily_results(secrets: dict, start_ms: int, end_ms: int) -> tuple[dict, list[str]]:
+    """Общий источник дохода для отчёта за вчера и ежедневного снимка."""
+    kucoin_symbols = (
+        kucoin_symbol_history.load_known_symbols()
+        if "kucoin_api_key" in secrets else set()
+    )
+    results = fetch_all(secrets, start_ms, end_ms, kucoin_symbols=kucoin_symbols)
+    ourbit_records, warnings = estimate_daily_funding(start_ms, end_ms)
+    if ourbit_records is not None:
+        results["ourbit"] = (ourbit_records, None)
+    return results, warnings
+
+
 def capture_yesterday_apr(secrets: dict, report_date: date | None = None) -> bool:
     """Собирает данные за полные вчерашние сутки и сохраняет APR-снимок."""
     if report_date is None:
@@ -126,16 +140,12 @@ def capture_yesterday_apr(secrets: dict, report_date: date | None = None) -> boo
 
     start = datetime(report_date.year, report_date.month, report_date.day, tzinfo=MSK)
     end = start + timedelta(days=1)
-    kucoin_symbols = (
-        kucoin_symbol_history.load_known_symbols()
-        if "kucoin_api_key" in secrets else set()
+    results, warnings = fetch_daily_results(
+        secrets, int(start.timestamp() * 1000), int(end.timestamp() * 1000),
     )
-    results = fetch_all(
-        secrets,
-        int(start.timestamp() * 1000),
-        int(end.timestamp() * 1000),
-        kucoin_symbols=kucoin_symbols,
-    )
+    if warnings:
+        print(f"[apr_history] За {report_date} снимок пропущен: {'; '.join(warnings)}", flush=True)
+        return False
     income, margin, roi, apr = daily_metrics(results)
     created = record_daily_apr(report_date, income, margin, roi, apr)
     if created:
