@@ -940,8 +940,8 @@ def _format_ourbit_pnl(rows, mark) -> str:
             margin_note = " (для процента нужна положительная маржа в I)"
             liquidation_note = " (ориентир ликвидации недоступен)"
         lines.append(
-            f"{marker} {label}: {pnl:+.2f} USDT{margin_note} · "
-            f"текущая цена {mark:g}{liquidation_note} · вход {entry:g} · объём {qty:g}"
+            f"{marker} {label}: {pnl:+.2f} USDT{margin_note} "
+            f"— цена: {mark:g}{liquidation_note}"
         )
     return "".join(f"\n   {line}" for line in lines)
 
