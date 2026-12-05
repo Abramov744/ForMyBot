@@ -115,6 +115,14 @@ def _settlement_prices(symbol, timestamps):
 
 
 def estimate_daily_funding(start_ms, end_ms):
+    return _estimate_from_sheet(end_ms, start_ms=start_ms)
+
+
+def estimate_open_funding(end_ms):
+    return _estimate_from_sheet(end_ms)
+
+
+def _estimate_from_sheet(end_ms, *, start_ms=None):
     """Возвращает записи оценки и предупреждения по неполным данным."""
     if not (os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
         return None, []
@@ -130,8 +138,8 @@ def estimate_daily_funding(start_ms, end_ms):
     return list(records.values()) or None, warnings
 
 
-def estimate_funding_by_row(rows, end_ms, *, start_ms=None):
-    """Считает funding по каждой строке. Без start_ms берёт только активные сделки."""
+def estimate_funding_by_row(rows, end_ms, *, start_ms=None, include_closed=False):
+    """Считает funding по строкам за указанный период или с открытия."""
     positions = defaultdict(list)
     warnings = []
     for number, row in enumerate(rows, _FIRST_DATA_ROW):
@@ -142,7 +150,7 @@ def estimate_funding_by_row(rows, end_ms, *, start_ms=None):
         coin = _extract_coin_base(str(row[_COL_COIN] or ""))
         if exchange not in ("ourbit", "aurbit", "orbit") or status not in ("active", "done") or not coin:
             continue
-        if start_ms is None and status != "active":
+        if start_ms is None and not include_closed and status != "active":
             continue
         try:
             opened = _sheet_time_ms(row[2])  # D — открытие
@@ -162,7 +170,7 @@ def estimate_funding_by_row(rows, end_ms, *, start_ms=None):
     records = {}
     for symbol, trades in positions.items():
         try:
-            rates = _settlement_rates(symbol, min(trade[1] for trade in trades), end_ms)
+            rates = _settlement_rates(symbol, min(trade[1] for trade in trades), max(trade[2] for trade in trades))
         except Exception as error:
             print(f"[funding/ourbit/{symbol}] Ошибка истории funding ({type(error).__name__})", flush=True)
             warnings.append(f"OurBit, {symbol}: история ставок недоступна.")
@@ -180,5 +188,15 @@ def estimate_funding_by_row(rows, end_ms, *, start_ms=None):
                 warnings.append(f"OurBit, строка {number} ({symbol}): нет расчётной цены на момент начисления.")
                 continue
             income = sum(qty * prices[timestamp] * rates[timestamp] for timestamp in settlements)
-            records[number] = {"symbol": symbol, "income": income, "asset": "USDT"}
+            record = {"symbol": symbol, "income": income, "asset": "USDT"}
+            if start_ms is None:
+                record["funding_rates"] = [(timestamp, rate) for timestamp, rate in sorted(rates.items())
+                                           if opened <= timestamp < closed]
+            if include_closed:
+                record["opened_ms"] = opened
+                record["settlements"] = [
+                    (timestamp, rate, prices.get(timestamp), qty, qty * prices[timestamp] * rate if rate else 0.0)
+                    for timestamp, rate in sorted(rates.items()) if opened <= timestamp < closed
+                ]
+            records[number] = record
     return records, warnings

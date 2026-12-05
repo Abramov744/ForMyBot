@@ -351,6 +351,7 @@ def compute_funding_total(secrets: dict, exchange: str, symbol: str, open_time_m
 def sync_once(secrets: dict) -> None:
     # Импорт здесь: оценка OurBit переиспользует чтение и индексы Sheets.
     from ourbit_daily_funding import estimate_funding_by_row
+    from ourbit_funding_history import save_funding_history
 
     ws = _with_sheets_retry(_open_worksheet)
 
@@ -358,9 +359,10 @@ def sync_once(secrets: dict) -> None:
 
     rows = _with_sheets_retry(ws.get, f"B{_FIRST_DATA_ROW}:Y",
                              value_render_option=ValueRenderOption.unformatted)
-    ourbit_records, ourbit_warnings = estimate_funding_by_row(rows, int(time.time() * 1000))
+    ourbit_records, ourbit_warnings = estimate_funding_by_row(rows, int(time.time() * 1000), include_closed=True)
     updates = [{"range": f"P{number}", "values": [[round(record["income"], 4)]]}
-               for number, record in ourbit_records.items()]
+               for number, record in ourbit_records.items()
+               if str(rows[number - _FIRST_DATA_ROW][_COL_STATUS]).strip().lower() == "active"]
     for warning in ourbit_warnings:
         print(f"[sheets_sync/ourbit] {warning}", flush=True)
     skipped = []
@@ -409,6 +411,12 @@ def sync_once(secrets: dict) -> None:
 
     if updates:
         _with_sheets_retry(ws.batch_update, updates)  # raw=True по умолчанию — числа пишутся как есть, не как формулы
+
+    if not ourbit_warnings:
+        try:
+            save_funding_history(ws.spreadsheet, ourbit_records)
+        except Exception as error:
+            print(f"[sheets_sync/ourbit] Ошибка записи архива ({type(error).__name__})", flush=True)
 
     print(f"[sheets_sync] Обновлено ячеек P: {len(updates)}.", flush=True)
     for row_number, coin, exchange_raw, reason in skipped:

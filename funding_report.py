@@ -2320,6 +2320,7 @@ def build_open_positions_report(results: dict) -> str:
         "gate":    ("Gate",    "change",  "symbol", "asset"),
         "kucoin":  ("KuCoin",  "funding", "symbol", "settleCurrency"),
         "dydx":    ("dYdX",    "payment", "symbol", "asset"),
+        "ourbit": ("OurBit (оценка по таблице)", "income", "symbol", "asset"),
     }
 
     all_totals: dict = defaultdict(float)
@@ -2341,7 +2342,8 @@ def build_open_positions_report(results: dict) -> str:
 
     if all_totals:
         combined.append("")
-        combined.append("💰 Итого по всем биржам:")
+        combined.append("💰 Итого по всем биржам (с оценкой OurBit):"
+                        if results.get("ourbit", (None, None))[0] else "💰 Итого по всем биржам:")
         for asset, val in sorted(all_totals.items()):
             emoji = "🟢" if val >= 0 else "🔴"
             combined.append(f"  {emoji} {asset}: {val:+.4f}")

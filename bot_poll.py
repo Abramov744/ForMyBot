@@ -55,6 +55,8 @@ from funding_report import (
 )
 import kucoin_symbol_history
 import apr_history
+from ourbit_daily_funding import estimate_open_funding
+from ourbit_funding_history import load_calendar_funding
 from close_spread import build_close_spread_report
 from funding_alerts import build_predicted_rates_report
 from funding_chart import (
@@ -362,7 +364,8 @@ def _append_daily_return_metrics(report: str, results: dict) -> tuple[str, dict 
 # ── Формирование и отправка отчёта ────────────────────────────────────────────
 
 def send_report_for_period(
-    secrets: dict, chat_id: str, start_ms: int, end_ms: int, include_return_metrics: bool = False
+    secrets: dict, chat_id: str, start_ms: int, end_ms: int, include_return_metrics: bool = False,
+    *, from_calendar: bool = False,
 ) -> None:
     token = secrets["telegram_token"]
     try:
@@ -372,6 +375,10 @@ def send_report_for_period(
         else:
             kucoin_symbols = kucoin_symbol_history.load_known_symbols() if "kucoin_api_key" in secrets else set()
             results = fetch_all(secrets, start_ms, end_ms, kucoin_symbols=kucoin_symbols)
+        if from_calendar:
+            records, ourbit_warnings = load_calendar_funding(start_ms, end_ms)
+            if records is not None:
+                results["ourbit"] = (records, None)
         ourbit_records = results.get("ourbit", (None, None))[0]
         report = build_report(
             start_ms, end_ms,
@@ -390,6 +397,8 @@ def send_report_for_period(
             if ourbit_warnings:
                 report += "\n\n⚠️ " + "\n⚠️ ".join(ourbit_warnings)
             report, chart_point = _append_daily_return_metrics(report, results)
+        elif ourbit_warnings:
+            report += "\n\n" + "\n".join(ourbit_warnings)
         send_telegram(token, chat_id, report)
         print("Отправлен отчёт.")
         if include_return_metrics:
@@ -459,6 +468,10 @@ def send_period_report(secrets: dict, chat_id: str, start_ms: int, end_ms: int, 
             )
         kucoin_symbols = kucoin_symbol_history.load_known_symbols() if "kucoin_api_key" in secrets else set()
         results, warnings = fetch_all_windowed(secrets, start_ms, end_ms, kucoin_symbols=kucoin_symbols)
+        ourbit_records, ourbit_warnings = load_calendar_funding(start_ms, end_ms)
+        warnings = [*warnings, *ourbit_warnings]
+        if ourbit_records is not None:
+            results["ourbit"] = (ourbit_records, None)
         report = build_report(
             start_ms, end_ms,
             *results.get("aster",   (None, None)),
@@ -468,6 +481,7 @@ def send_period_report(secrets: dict, chat_id: str, start_ms: int, end_ms: int, 
             *results.get("kucoin",  (None, None)),
             *results.get("dydx",    (None, None)),
             *results.get("htx",     (None, None)),
+            ourbit_records=ourbit_records,
         )
         if warnings:
             report += "\n\n" + "\n".join(warnings)
@@ -513,7 +527,12 @@ def send_open_positions_report(secrets: dict, chat_id: str) -> None:
     try:
         send_telegram(token, chat_id, "⏳ Собираю данные по открытым позициям, это может занять до минуты…")
         results = fetch_all_time_open_positions(secrets)
+        ourbit_records, ourbit_warnings = estimate_open_funding(int(datetime.now(MSK).timestamp() * 1000))
+        if ourbit_records is not None:
+            results["ourbit"] = (ourbit_records, None)
         report = build_open_positions_report(results)
+        if ourbit_warnings:
+            report += "\n\n⚠️ " + "\n⚠️ ".join(ourbit_warnings)
         send_telegram(token, chat_id, report)
         print("Отправлен отчёт по открытым позициям.")
     except Exception as e:
@@ -723,7 +742,7 @@ def handle_callback_query(secrets: dict, cq: dict, allowed_chat_ids: set) -> Non
         except ValueError as e:
             send_telegram(token, chat_id, f"⚠️ {e}")
             return
-        send_report_for_period(secrets, chat_id, start_ms, end_ms)
+        send_report_for_period(secrets, chat_id, start_ms, end_ms, from_calendar=True)
         return
 
     if data.startswith("cal:period:"):

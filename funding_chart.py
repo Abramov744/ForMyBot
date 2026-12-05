@@ -102,7 +102,7 @@ from funding_alerts import (
 
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
-"gate": "Gate", "dydx": "dYdX",
+"gate": "Gate", "dydx": "dYdX", "ourbit": "OurBit",
 }
 # Кислотная неоновая палитра — тёмный фон + свечение линий, см. build_positions_apr_chart.
 # Базовый цвет биржи — используется для ПЕРВОЙ (по алфавиту символа) открытой
@@ -340,6 +340,23 @@ def _collect_series(open_results: dict) -> dict:
                 if points:
                     series[("dydx", symbol)] = [(t, r, DYDX_FUNDING_INTERVAL_HOURS) for t, r in points]
 
+        elif exchange == "ourbit":
+            by_symbol = defaultdict(dict)
+            for record in records:
+                by_symbol[record["symbol"]].update(record.get("funding_rates", []))
+            for symbol, rates in by_symbol.items():
+                points = sorted((t, rate) for t, rate in rates.items() if t >= cutoff_ms)
+                if not points:
+                    continue
+                try:
+                    _, _, interval_hours = get_predicted_rate(exchange, symbol)
+                except Exception as error:
+                    if len(points) < 2:
+                        print(f"[chart/ourbit] Интервал funding недоступен для {symbol}: {type(error).__name__}")
+                        continue
+                    interval_hours = (points[-1][0] - points[-2][0]) / 3_600_000
+                series[(exchange, symbol)] = [(t, rate, interval_hours) for t, rate in points]
+
         elif exchange in ("aster", "gate"):
             time_field = {"aster": "time", "gate": "time"}[exchange]
             time_in_seconds = exchange == "gate"
@@ -554,6 +571,7 @@ _PERIOD_INCOME_FIELDS = {
     "lighter": ("change",  "timestamp",        "s"),
     "gate":    ("change",  "time",             "s"),
     "kucoin":  ("funding", "timePoint",        "ms"),
+    "ourbit": ("income", "time_ms", "ms"),
 }
 
 PROFIT_COLOR = "#39ff14"      # прибыльный день / рост накопительного итога — цвет "плюс", не привязан к конкретной бирже (просто переиспользован кислотный зелёный из EXCHANGE_COLORS)
