@@ -193,7 +193,7 @@ def build_close_spread_report(secrets, *, min_spread=None):
             if min_spread is None:
                 positions_to_price.extend((exchange, coin, f"{coin}_USDT", row) for row in rows)
 
-        for exchange, coin, symbol, (number, spot, qty_cell) in positions_to_price:
+        for exchange, coin, symbol, (number, spot, qty_cell, *_) in positions_to_price:
             label = f"{coin} · {spot or '?'} / {exchange} · строка {number}"
             if exchange == "ourbit":
                 label += " · позиция указана в таблице"
@@ -261,7 +261,7 @@ def build_close_spread_report(secrets, *, min_spread=None):
             (lines if min_spread is None else alerts).append("\n".join(details))
     for (exchange, coin), rows in pairs.items():
         if (exchange, coin) not in matched:
-            for number, _, _ in rows:
+            for number, *_ in rows:
                 lines.append(f"{coin} · {exchange or '?'} · строка {number} — открытый шорт не подтверждён.")
     return lines if min_spread is None else alerts
 

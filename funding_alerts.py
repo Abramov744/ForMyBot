@@ -495,21 +495,21 @@ def _fmt_next_time(next_ms: int | None) -> str:
     return dt_msk.strftime("%Y-%m-%d %H:%M МСК")
 
 
-def _get_funding_positions(secrets: dict) -> tuple[dict, set]:
+def _get_funding_positions(secrets: dict) -> tuple[dict, set, dict]:
     """Дополняет позиции для мониторинга funding активными строками OurBit."""
     positions, failed = get_open_positions(secrets)
     if not (os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
-        return positions, failed
+        return positions, failed, {}
 
     try:
-        symbols = sorted({f"{coin}_USDT" for exchange, coin in read_active_sheet_pairs()
-                          if exchange == "ourbit" and coin})
+        ourbit_rows = {f"{coin}_USDT": rows for (exchange, coin), rows in read_active_sheet_pairs().items()
+                       if exchange == "ourbit" and coin}
     except Exception as error:
         print(f"[funding/ourbit] Не удалось прочитать активные строки ({type(error).__name__})", flush=True)
-        return positions, failed | {"ourbit"}
-    if symbols:
-        positions = {**positions, "ourbit": symbols}
-    return positions, failed
+        return positions, failed | {"ourbit"}, {}
+    if ourbit_rows:
+        positions = {**positions, "ourbit": sorted(ourbit_rows)}
+    return positions, failed, ourbit_rows
 
 
 def check_funding_alerts(secrets: dict, state: dict) -> None:
@@ -520,7 +520,7 @@ def check_funding_alerts(secrets: dict, state: dict) -> None:
     token = secrets["telegram_token"]
     chat_ids = secrets["telegram_chat_ids"]
 
-    open_positions, failed_exchanges = _get_funding_positions(secrets)
+    open_positions, failed_exchanges, _ = _get_funding_positions(secrets)
     seen_keys = set()
 
     for exchange, symbols in open_positions.items():
@@ -887,6 +887,65 @@ _MARGIN_PNL_FETCHERS = {
 }
 
 
+def _fetch_ourbit_mark_prices(symbols) -> dict:
+    response = requests.get(
+        f"{OURBIT_FUTURES_BASE_URL}/api/v1/contract/ticker",
+        proxies=_get_ourbit_proxies(), timeout=10,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("success") is False:
+        raise ValueError(f"OurBit API: {payload.get('code')}")
+    tickers = payload["data"]
+    if isinstance(tickers, dict):
+        tickers = [tickers]
+    prices = {}
+    for ticker in tickers:
+        symbol = ticker.get("symbol")
+        if symbol not in symbols:
+            continue
+        try:
+            price = float(ticker["fairPrice"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if isfinite(price) and price > 0:
+            prices[symbol] = price
+    return prices
+
+
+def _format_ourbit_pnl(rows, mark) -> str:
+    if mark is None:
+        return "\n   ⚠️ P&L шорта: текущая расчётная цена недоступна."
+    lines = []
+    for number, _, qty_cell, entry_cell, margin_cell in rows:
+        label = f"P&L шорта (строка {number})" if len(rows) > 1 else "P&L шорта"
+        try:
+            qty, entry = float(qty_cell), float(entry_cell)
+            if not all(isfinite(value) and value > 0 for value in (qty, entry)):
+                raise ValueError
+        except (TypeError, ValueError):
+            lines.append(f"⚠️ {label}: нужны объём в W и цена входа в Y. Текущая цена: {mark:g}.")
+            continue
+        pnl = (entry - mark) * qty
+        marker = "🟢" if pnl > 0 else "🔴" if pnl < 0 else "⚪"
+        try:
+            margin = float(margin_cell)
+            if not isfinite(margin) or margin <= 0:
+                raise ValueError
+            margin_note = f" ({pnl / margin * 100:+.1f}% от маржи)"
+            # Ориентир исчерпания маржи без требований биржи к поддерживающей марже.
+            liquidation_price = entry + margin / qty
+            liquidation_note = f" (ликвидация ≈ {liquidation_price:g})"
+        except (TypeError, ValueError):
+            margin_note = " (для процента нужна положительная маржа в I)"
+            liquidation_note = " (ориентир ликвидации недоступен)"
+        lines.append(
+            f"{marker} {label}: {pnl:+.2f} USDT{margin_note} · "
+            f"текущая цена {mark:g}{liquidation_note} · вход {entry:g} · объём {qty:g}"
+        )
+    return "".join(f"\n   {line}" for line in lines)
+
+
 def build_predicted_rates_report(secrets: dict) -> str:
     """
     В отличие от build_open_positions_report в funding_report.py (это уже
@@ -919,7 +978,7 @@ def build_predicted_rates_report(secrets: dict) -> str:
     копируются заново.
     """
     lines = ["🔮 Прогнозная ставка funding по открытым позициям (на следующую выплату)"]
-    open_positions, failed_exchanges = _get_funding_positions(secrets)
+    open_positions, failed_exchanges, ourbit_rows = _get_funding_positions(secrets)
 
     if failed_exchanges:
         labels = ", ".join(EXCHANGE_LABELS.get(ex, ex) for ex in sorted(failed_exchanges))
@@ -929,6 +988,13 @@ def build_predicted_rates_report(secrets: dict) -> str:
         lines.append("")
         lines.append("Сейчас нет ни одной открытой позиции ни на одной подключённой бирже (либо не удалось получить данные — см. предупреждение выше).")
         return "\n".join(lines)
+
+    ourbit_marks = {}
+    if ourbit_rows:
+        try:
+            ourbit_marks = _fetch_ourbit_mark_prices(ourbit_rows)
+        except Exception as error:
+            print(f"[rates/ourbit] Не удалось получить расчётные цены ({type(error).__name__})", flush=True)
 
     any_rate = False
     for exchange, symbols in open_positions.items():
@@ -1003,6 +1069,8 @@ def build_predicted_rates_report(secrets: dict) -> str:
             PnL/% от маржи — это отдельные, независимые друг от друга
             данные.
             """
+            if exchange == "ourbit":
+                return _format_ourbit_pnl(ourbit_rows[symbol], ourbit_marks.get(symbol))
             info = prices_by_symbol.get(symbol)
             if not info or not info.get("entry_price"):
                 return ""

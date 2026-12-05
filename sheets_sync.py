@@ -134,8 +134,10 @@ _FIRST_DATA_ROW = 8
 # Смещения столбцов внутри читаемого диапазона B{row}:O{row} (0 = B, ...).
 _COL_COIN = 0        # B — монета
 _COL_STATUS = 1      # C — статус (active/done/пусто)
+_COL_SHORT_MARGIN = 7  # I — маржа шорта OurBit
 _COL_SPOT_EXCHANGE = 11  # M — спот-биржа
 _COL_COIN_QTY = 21  # W — объём спота в монетах
+_COL_SHORT_ENTRY_PRICE = 23  # Y — цена входа в шорт
 _COL_EXCHANGE2 = 13  # O — Биржа 2
 
 # Ячейка, откуда берётся "снимок" текущего времени при закрытии позиции —
@@ -200,20 +202,20 @@ def _with_sheets_retry(fn, *args, **kwargs):
 def read_active_sheet_pairs():
     """Активные строки, сгруппированные по бирже шорта и монете."""
     worksheet = _with_sheets_retry(_open_worksheet)
-    rows = _with_sheets_retry(worksheet.get, f"B{_FIRST_DATA_ROW}:W",
+    rows = _with_sheets_retry(worksheet.get, f"B{_FIRST_DATA_ROW}:Y",
                              value_render_option=ValueRenderOption.unformatted)
     pairs = defaultdict(list)
     for number, row in enumerate(rows, _FIRST_DATA_ROW):
-        fields = row + [None] * (_COL_COIN_QTY + 1 - len(row))
-        coin, status, spot, future, qty = (fields[index] for index in (
-            _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2, _COL_COIN_QTY,
+        fields = row + [None] * (_COL_SHORT_ENTRY_PRICE + 1 - len(row))
+        coin, status, spot, future, qty, short_entry, short_margin = (fields[index] for index in (
+            _COL_COIN, _COL_STATUS, _COL_SPOT_EXCHANGE, _COL_EXCHANGE2, _COL_COIN_QTY, _COL_SHORT_ENTRY_PRICE, _COL_SHORT_MARGIN,
         ))
         if coin and str(status).strip().lower() == "active":
             exchange = str(future or "").strip().lower()
             if exchange in ("aurbit", "orbit"):
                 exchange = "ourbit"
             key = (exchange, _extract_coin_base(str(coin)))
-            pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty))
+            pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty, short_entry, short_margin))
     return pairs
 
 
