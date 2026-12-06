@@ -66,16 +66,22 @@ liquidation_alerts.py, одна запись на биржу.
 
 import os
 import time
+from math import isclose, isfinite
 
 from balances import _gate_futures_account_raw
+from funding_alerts import _fetch_ourbit_mark_prices
 from funding_report import (
     load_secrets, send_telegram_broadcast, _cached_raw_positions,
     _lighter_user_stats_raw, _lighter_positions_raw,
     _dydx_subaccount_raw, _htx_cross_account_raw,
 )
 
+from sheets_sync import read_active_sheet_pairs
+
 MARGIN_CHECK_INTERVAL_MINUTES = float(os.environ.get("MARGIN_CHECK_INTERVAL_MINUTES", "5"))
 MARGIN_ALERT_THRESHOLD = float(os.environ.get("MARGIN_ALERT_THRESHOLD", "0.70"))
+
+_OURBIT_MARGIN_ALERT_THRESHOLD = 0.80
 
 _LABELS = {"gate": "Gate", "lighter": "Lighter", "dydx": "dYdX", "htx": "HTX"}
 
@@ -186,6 +192,31 @@ def _htx_margin_snapshot(secrets: dict) -> list:
     return out
 
 
+def _ourbit_margin_snapshot(secrets: dict) -> list:
+    """Риск по каждой активной строке OurBit на основе W, Y и I."""
+    positions = {f"{coin}_USDT": rows for (exchange, coin), rows in read_active_sheet_pairs().items()
+                 if exchange == "ourbit" and coin}
+    if not positions:
+        return []
+    marks = _fetch_ourbit_mark_prices(positions)
+    snapshot = []
+    for symbol, rows in positions.items():
+        mark = marks.get(symbol)
+        for number, _, qty_cell, entry_cell, margin_cell in rows:
+            item = {"currency": "USDT", "position": (symbol, number), "unrealized": None}
+            snapshot.append(item)
+            try:
+                qty, entry, margin = map(float, (qty_cell, entry_cell, margin_cell))
+                if not all(isfinite(value) and value > 0 for value in (qty, entry, margin)):
+                    raise ValueError
+            except (TypeError, ValueError):
+                print(f"[margin/ourbit] Строка {number}: нужны положительные значения I, W и Y.", flush=True)
+                continue
+            if mark is not None:
+                item.update(margin_base=margin, unrealized=(entry - mark) * qty, mark=mark)
+    return snapshot
+
+
 _MARGIN_FETCHERS = {
     "gate": (_gate_margin_snapshot, "gate_api_key"),
     "lighter": (_lighter_margin_snapshot, "lighter_account_index"),
@@ -215,28 +246,47 @@ def check_margin_alerts(secrets: dict, state: dict) -> None:
     seen_keys = set()
     failed_exchanges = set()
 
-    for exchange, (fetcher, secret_key) in _MARGIN_FETCHERS.items():
-        if secret_key not in secrets:
-            continue
+    fetchers = {exchange: fetcher for exchange, (fetcher, secret_key) in _MARGIN_FETCHERS.items()
+                if secret_key in secrets}
+    if os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
+        fetchers["ourbit"] = _ourbit_margin_snapshot
+
+    for exchange, fetcher in fetchers.items():
         try:
             snapshot = fetcher(secrets)
         except Exception as e:
-            print(f"[margin/{exchange}] Не удалось получить баланс счёта: {e}")
+            print(f"[margin/{exchange}] Не удалось получить данные о марже: {e}")
             failed_exchanges.add(exchange)
             continue
 
         for item in snapshot:
             currency = item["currency"]
-            key = (exchange, currency)
+            position = item.get("position")
+            key = (exchange, *position) if position else (exchange, currency)
             seen_keys.add(key)
 
-            margin_base, unrealized = item["margin_base"], item["unrealized"]
+            unrealized = item["unrealized"]
+            if unrealized is None:
+                continue
+            margin_base = item["margin_base"]
             pct = (-unrealized / margin_base) if unrealized < 0 and margin_base > 0 else 0.0
             was_triggered = state.get(key, False)
-            is_triggered = unrealized < 0 and pct >= MARGIN_ALERT_THRESHOLD
+            threshold = _OURBIT_MARGIN_ALERT_THRESHOLD if position else MARGIN_ALERT_THRESHOLD
+            is_triggered = unrealized < 0 and (
+                pct >= threshold or (position is not None and isclose(pct, threshold, abs_tol=1e-12, rel_tol=0))
+            )
 
             if is_triggered and not was_triggered:
-                text = _fmt_alert(exchange, currency, margin_base, unrealized, pct)
+                if position:
+                    symbol, number = position
+                    text = (
+                        f"🚨 OurBit · {symbol} (строка {number}): расчётный убыток достиг "
+                        f"{pct:.1%} от маржи позиции\n"
+                        f"Маржа из I: {margin_base:g} USDT · P&L: {unrealized:+.2f} USDT\n"
+                        f"Расчётная цена: {item['mark']:g}"
+                    )
+                else:
+                    text = _fmt_alert(exchange, currency, margin_base, unrealized, pct)
                 send_telegram_broadcast(token, chat_ids, text)
                 print(f"[margin] Отправлен алерт: {exchange} {currency} {pct:.1%}")
 
@@ -257,7 +307,7 @@ def margin_alert_loop(secrets: dict | None = None) -> None:
     state: dict = {}
     interval_s = max(30.0, MARGIN_CHECK_INTERVAL_MINUTES * 60)
     print(f"[margin] Запущен цикл проверки маржи каждые "
-          f"{MARGIN_CHECK_INTERVAL_MINUTES:.0f} мин, порог {MARGIN_ALERT_THRESHOLD:.0%}.", flush=True)
+          f"{MARGIN_CHECK_INTERVAL_MINUTES:.0f} мин, порог {MARGIN_ALERT_THRESHOLD:.0%}, OurBit — {_OURBIT_MARGIN_ALERT_THRESHOLD:.0%}.", flush=True)
 
     while True:
         try:
