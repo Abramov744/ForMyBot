@@ -7,6 +7,7 @@ import gspread
 from gspread.utils import ValueRenderOption
 
 from funding_report import MSK
+from ourbit_daily_funding import estimate_calendar_funding
 from sheets_sync import _open_worksheet, _with_sheets_retry
 
 _TAB = "OurBit"
@@ -85,9 +86,19 @@ def load_calendar_funding(start_ms, end_ms):
                 if not isfinite(income):
                     raise ValueError("Некорректная сумма funding")
                 records.append({"symbol": row[1], "time_ms": timestamp, "income": income, "asset": "USDT"})
-        return records, []
+        if records:
+            return records, []
     except gspread.WorksheetNotFound:
-        return None, ["⚠️ OurBit: вкладка истории появится после часовой синхронизации."]
+        print("[calendar/ourbit] Вкладка истории ещё не создана.", flush=True)
     except Exception as error:
-        print(f"[calendar/ourbit] Ошибка чтения истории ({type(error).__name__})", flush=True)
-        return None, ["⚠️ OurBit: не удалось прочитать вкладку истории funding."]
+        print(f"[calendar/ourbit] Ошибка чтения истории ({type(error).__name__}): {error}", flush=True)
+
+    # Вкладка может ещё не заполниться или оказаться недоступной.
+    # Для отчёта восстанавливаем начисления из тех же источников, что и P.
+    records, warnings = estimate_calendar_funding(start_ms, end_ms)
+    if records:
+        return records, ["ℹ️ OurBit: оценка пересчитана по истории ставок и fair price за выбранный период.",
+                         *(f"⚠️ {warning}" for warning in warnings)]
+    if warnings:
+        return None, [f"⚠️ {warning}" for warning in warnings]
+    return None, []

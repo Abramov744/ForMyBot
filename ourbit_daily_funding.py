@@ -122,7 +122,18 @@ def estimate_open_funding(end_ms):
     return _estimate_from_sheet(end_ms)
 
 
-def _estimate_from_sheet(end_ms, *, start_ms=None):
+def estimate_calendar_funding(start_ms, end_ms):
+    """Пересчитывает отдельные начисления для календарных графиков."""
+    positions, warnings = _estimate_from_sheet(end_ms, start_ms=start_ms, include_settlements=True)
+    records = [
+        {"symbol": position["symbol"], "time_ms": timestamp, "income": income, "asset": "USDT"}
+        for position in positions or []
+        for timestamp, _, _, _, income in position["settlements"]
+    ]
+    return records, warnings
+
+
+def _estimate_from_sheet(end_ms, *, start_ms=None, include_settlements=False):
     """Возвращает записи оценки и предупреждения по неполным данным."""
     if not (os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
         return None, []
@@ -134,11 +145,13 @@ def _estimate_from_sheet(end_ms, *, start_ms=None):
         print(f"[report/ourbit] Ошибка чтения таблицы ({type(error).__name__})", flush=True)
         return None, ["OurBit: не удалось прочитать таблицу сделок."]
 
-    records, warnings = estimate_funding_by_row(rows, end_ms, start_ms=start_ms)
+    records, warnings = estimate_funding_by_row(
+        rows, end_ms, start_ms=start_ms, include_settlements=include_settlements,
+    )
     return list(records.values()) or None, warnings
 
 
-def estimate_funding_by_row(rows, end_ms, *, start_ms=None, include_closed=False):
+def estimate_funding_by_row(rows, end_ms, *, start_ms=None, include_closed=False, include_settlements=False):
     """Считает funding по строкам за указанный период или с открытия."""
     positions = defaultdict(list)
     warnings = []
@@ -192,7 +205,7 @@ def estimate_funding_by_row(rows, end_ms, *, start_ms=None, include_closed=False
             if start_ms is None:
                 record["funding_rates"] = [(timestamp, rate) for timestamp, rate in sorted(rates.items())
                                            if opened <= timestamp < closed]
-            if include_closed:
+            if include_closed or include_settlements:
                 record["opened_ms"] = opened
                 record["settlements"] = [
                     (timestamp, rate, prices.get(timestamp), qty, qty * prices[timestamp] * rate if rate else 0.0)
