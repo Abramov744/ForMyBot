@@ -728,7 +728,7 @@ def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: d
             if price_fetcher:
                 try:
                     futures_close_price = (
-                        price_fetcher(secrets, symbol, prev_lighter_sides.get(symbol))
+                        price_fetcher(secrets, symbol, (prev_lighter_sides or {}).get(symbol))
                         if exchange == "lighter" else price_fetcher(secrets, symbol)
                     )
                     if futures_close_price is None:
@@ -775,9 +775,14 @@ def check_closed_positions(secrets: dict, prev_open: dict, prev_lighter_sides: d
     for exchange in failed_exchanges:
         if exchange in prev_open:
             new_state[exchange] = prev_open[exchange]
-    if "lighter" not in failed_exchanges:
-        prev_lighter_sides.clear()
-        prev_lighter_sides.update(current_lighter_sides)
+    if prev_lighter_sides is not None and "lighter" not in failed_exchanges:
+        try:
+            current_lighter_sides = _lighter_position_sides(secrets)
+        except Exception as exc:
+            print(f"[sltp/lighter] Не удалось обновить сторону позиции: {exc}")
+        else:
+            prev_lighter_sides.clear()
+            prev_lighter_sides.update(current_lighter_sides)
     return new_state
 
 
