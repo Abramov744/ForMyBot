@@ -61,6 +61,7 @@ import calculator
 import entry_price
 from bot_worker import poll_forever
 from close_spread import close_spread_alert_loop
+from entry_spread_alerts import _SCANNER_VARIABLES, entry_spread_alert_loop
 from funding_alerts import alert_loop
 from funding_report import load_secrets
 from liquidation_alerts import liquidation_alert_loop
@@ -727,6 +728,9 @@ def main():
     threading.Thread(target=sltp_alert_loop, args=(secrets,), daemon=True, name="sltp-alerts").start()
     threading.Thread(target=liquidation_alert_loop, args=(secrets,), daemon=True, name="liquidation-alerts").start()
     threading.Thread(target=margin_alert_loop, args=(secrets,), daemon=True, name="margin-alerts").start()
+    if all(os.environ.get(name) for name in _SCANNER_VARIABLES):
+        threading.Thread(target=entry_spread_alert_loop, args=(secrets,), daemon=True, name="entry-spread-alerts").start()
+
 
     # Опционально: пользователь может не подключать Google Sheet вовсе —
     # тогда просто не запускаем поток, а не падаем и не блокируем всё
