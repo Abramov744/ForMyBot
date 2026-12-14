@@ -81,6 +81,7 @@ from liquidation_alerts import (
     _lighter_liquidation_positions,
     _dydx_liquidation_positions,
     _htx_liquidation_positions,
+    _xt_liquidation_positions,
 )
 from sheets_sync import read_active_sheet_pairs
 from funding_report import (
@@ -98,6 +99,7 @@ from funding_report import (
     fetch_kucoin_open_symbols,
     fetch_dydx_open_symbols,
     fetch_htx_open_symbols,
+    xt_open_times,
     HTX_BASE_URL,
     _cached_raw_positions,
     _aster_positions_raw,
@@ -124,7 +126,7 @@ FUNDING_ALERT_THRESHOLD = float(os.environ.get("FUNDING_ALERT_THRESHOLD", "0.0")
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
 "gate": "Gate", "kucoin": "KuCoin", "dydx": "dYdX",
-    "htx": "HTX", "ourbit": "OurBit · позиции указаны в таблице",
+    "htx": "HTX", "xt": "XT.COM", "ourbit": "OurBit · позиции указаны в таблице",
 }
 
 # Дефолтный интервал выплат (часы), используется только если биржа не
@@ -238,6 +240,13 @@ def get_open_positions(secrets: dict) -> tuple[dict, set]:
         except Exception as e:
             print(f"[alerts/htx] Не удалось получить открытые позиции: {e}")
             failed.add("htx")
+
+    if "xt_api_key" in secrets:
+        try:
+            result["xt"] = sorted(xt_open_times(secrets))
+        except Exception as error:
+            print(f"[alerts/xt] Не удалось получить открытые шорты: {error}")
+            failed.add("xt")
 
     return result, failed
 
@@ -448,7 +457,11 @@ def _fetch_ourbit_predicted_rate(symbol: str) -> tuple[float, int, float]:
     return rate, next_ms, interval_hours
 
 
+from xt_exchange import fetch_predicted_rate as _fetch_xt_predicted_rate
+
+
 _PREDICTED_RATE_FETCHERS = {
+    "xt": _fetch_xt_predicted_rate,
     "aster": _fetch_aster_predicted_rate,
     "bybit": _fetch_bybit_predicted_rate,
     "gate": _fetch_gate_predicted_rate,
@@ -871,6 +884,7 @@ _PRICE_FETCHERS = {
     "lighter": _lighter_liquidation_positions,
     "dydx": _dydx_liquidation_positions,
     "htx": _htx_liquidation_positions,
+    "xt": _xt_liquidation_positions,
 }
 
 # Биржи, для которых /rates показывает % от поддерживаемой МАРЖИ СЧЁТА

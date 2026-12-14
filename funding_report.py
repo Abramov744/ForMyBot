@@ -65,6 +65,10 @@ def load_secrets() -> dict:
         result["bybit_api_key"]    = bybit_api_key
         result["bybit_api_secret"] = bybit_api_secret
 
+    if os.environ.get("XT_API_KEY") and os.environ.get("XT_API_SECRET"):
+        result["xt_api_key"] = os.environ["XT_API_KEY"].strip()
+        result["xt_api_secret"] = os.environ["XT_API_SECRET"].strip()
+
     # Lighter — опционально
     lighter_account_index = os.environ.get("LIGHTER_ACCOUNT_INDEX")
     lighter_auth_token    = os.environ.get("LIGHTER_AUTH_TOKEN")
@@ -1622,6 +1626,49 @@ def _ourbit_sign(api_secret: str, query_string: str) -> str:
     return hmac.new(api_secret.encode("utf-8"), query_string.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def xt_open_shorts(secrets):
+    from xt_exchange import credentials_from_secrets, fetch_positions
+
+    credentials = credentials_from_secrets(secrets)
+    positions = _cached_raw_positions("xt:linear", lambda: fetch_positions(credentials))
+    return [p for p in positions if p["positionSide"].upper() == "SHORT"
+            and float(p["positionSize"]) != 0 and p["contractType"] == "PERPETUAL"
+            and p["symbol"].lower().endswith("_usdt")]
+
+
+def xt_open_times(secrets):
+    return {p["symbol"].upper(): int(p.get("openTime") or 0) or None for p in xt_open_shorts(secrets)}
+
+
+def fetch_xt(secrets, start_ms, end_ms, symbol=None):
+    from xt_exchange import credentials_from_secrets, fetch_funding, fetch_funding_symbols
+
+    credentials = credentials_from_secrets(secrets)
+    if symbol is not None:
+        return fetch_funding(credentials, start_ms, end_ms, symbol)
+    # XT поддерживает запрос начислений по контракту. В число контрактов
+    # включаем и позиции, закрытые к настоящему моменту.
+    symbols = fetch_funding_symbols(credentials, start_ms, int(time.time() * 1000))
+    return [record for market in sorted(symbols)
+            for record in fetch_funding(credentials, start_ms, end_ms, market)]
+
+
+def fetch_xt_open_funding(secrets, symbol, start_ms, end_ms, open_time_ms=None):
+    if open_time_ms is None:
+        from xt_exchange import credentials_from_secrets, fetch_closed_positions
+
+        # В снимке XT время открытия может отсутствовать. Последнее
+        # закрытие шорта отделяет начисления предыдущей сделки.
+        closed = fetch_closed_positions(
+            credentials_from_secrets(secrets), start_ms, int(time.time() * 1000), symbol,
+        )
+        open_time_ms = max((int(row["closeTime"]) + 1 for row in closed
+                            if row["symbol"].upper() == symbol.upper()
+                            and row["positionSide"].upper() == "SHORT"), default=start_ms)
+    return [record for record in fetch_xt(secrets, max(start_ms, open_time_ms), end_ms, symbol)
+            if record["side"] == "SHORT"]
+
+
 def fetch_all(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols=None) -> dict:
     """
     Опрашивает все биржи за период [start_ms, end_ms).
@@ -1724,6 +1771,14 @@ def fetch_all(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols=None) ->
         except Exception as e:
             print(f"[HTX] Ошибка: {e}")
             results["htx"] = (None, str(e))
+
+    if "xt_api_key" in secrets:
+        try:
+            records = fetch_xt(secrets, start_ms, end_ms)
+            results["xt"] = (records, None)
+        except Exception as error:
+            print(f"[XT/funding] {error}")
+            results["xt"] = (None, str(error))
 
     return results
 
@@ -1974,6 +2029,14 @@ def fetch_all_windowed(secrets: dict, start_ms: int, end_ms: int, kucoin_symbols
         except Exception as e:
             print(f"[HTX] Ошибка: {e}")
             results["htx"] = (None, str(e))
+
+    if "xt_api_key" in secrets:
+        try:
+            records = fetch_xt(secrets, start_ms, end_ms)
+            results["xt"] = (records, None)
+        except Exception as error:
+            print(f"[XT/funding] {error}")
+            results["xt"] = (None, str(error))
 
     return results, warnings
 
@@ -2300,6 +2363,18 @@ def fetch_all_time_open_positions(secrets: dict) -> dict:
             print(f"[dYdX/positions] Ошибка: {e}")
             results["dydx"] = (None, str(e))
 
+    if "xt_api_key" in secrets:
+        try:
+            records = []
+            positions = xt_open_times(secrets)
+            for symbol, opened in positions.items():
+                records.extend(fetch_xt_open_funding(secrets, symbol, lookback_start_ms, now_ms, opened))
+            if positions:
+                results["xt"] = (records, None)
+        except Exception as error:
+            print(f"[XT/positions] {error}")
+            results["xt"] = (None, str(error))
+
     return results
 
 
@@ -2320,6 +2395,7 @@ def build_open_positions_report(results: dict) -> str:
         "gate":    ("Gate",    "change",  "symbol", "asset"),
         "kucoin":  ("KuCoin",  "funding", "symbol", "settleCurrency"),
         "dydx":    ("dYdX",    "payment", "symbol", "asset"),
+        "xt": ("XT.COM", "income", "symbol", "asset"),
         "ourbit": ("OurBit (оценка по таблице)", "income", "symbol", "asset"),
     }
 
@@ -2405,7 +2481,7 @@ def build_report(start_ms: int, end_ms: int,
                  kucoin_records: list | None = None, kucoin_error: str | None = None,
                  dydx_records: list | None = None, dydx_error: str | None = None,
                  htx_records: list | None = None, htx_error: str | None = None,
-                 *, ourbit_records: list | None = None) -> str:
+                 *, ourbit_records: list | None = None, xt_result: tuple = (None, None)) -> str:
 
     header = [
         "📊 Отчёт по funding fee",
@@ -2480,6 +2556,11 @@ def build_report(start_ms: int, end_ms: int,
         )
         combined.extend(htx_lines)
 
+    xt_totals = {}
+    if xt_result != (None, None):
+        xt_lines, xt_totals = _section_lines("XT.COM", *xt_result, "income", "symbol", "asset")
+        combined.extend(["", *xt_lines])
+
     ourbit_totals = {}
     if ourbit_records is not None:
         combined.append("")
@@ -2490,14 +2571,14 @@ def build_report(start_ms: int, end_ms: int,
 
     # Итог по всем биржам
     if (bybit_totals or aster_totals or lighter_totals or gate_totals
-            or kucoin_totals or dydx_totals or htx_totals or ourbit_totals):
+            or kucoin_totals or dydx_totals or htx_totals or ourbit_totals or xt_totals):
         combined.append("")
         combined.append("💰 Итого по всем биржам (с оценкой OurBit):"
                         if ourbit_totals else "💰 Итого по всем биржам:")
         all_assets: set = (
             set(aster_totals) | set(bybit_totals) | set(lighter_totals)
             | set(gate_totals) | set(gate_totals) | set(kucoin_totals) | set(dydx_totals)
-            | set(htx_totals) | set(ourbit_totals)
+            | set(htx_totals) | set(ourbit_totals) | set(xt_totals)
         )
         for asset in sorted(all_assets):
             total = (
@@ -2509,6 +2590,7 @@ def build_report(start_ms: int, end_ms: int,
                 + dydx_totals.get(asset, 0.0)
                 + htx_totals.get(asset, 0.0)
                 + ourbit_totals.get(asset, 0.0)
+                + xt_totals.get(asset, 0.0)
             )
             emoji = "🟢" if total >= 0 else "🔴"
             combined.append(f"  {emoji} {asset}: {total:+.4f}")
@@ -2571,6 +2653,7 @@ def main():
         *results.get("kucoin",  (None, None)),
         *results.get("dydx",    (None, None)),
         *results.get("htx",     (None, None)),
+        xt_result=results.get("xt", (None, None)),
     )
 
     send_telegram_broadcast(secrets["telegram_token"], secrets["telegram_chat_ids"], message)

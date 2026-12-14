@@ -138,7 +138,7 @@ def _trim_to_current_open_position(secrets: dict, exchange: str, symbol: str, re
 
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
-"gate": "Gate", "kucoin": "KuCoin", "dydx": "dYdX", "htx": "HTX",
+"gate": "Gate", "kucoin": "KuCoin", "dydx": "dYdX", "htx": "HTX", "xt": "XT.COM",
 }
 
 # income_field/symbol_field/asset_field — те же имена полей, что и в
@@ -159,6 +159,7 @@ EXCHANGE_FIELDS = {
     # "symbol"/"asset" — синтетические поля, которые fetch_htx сама
     # добавляет в каждую запись (contract_code/asset из swap_financial_record),
     # тот же приём, что и у dYdX выше.
+    "xt": {"income": "income", "symbol": "symbol", "asset": "asset"},
     "htx":     {"income": "payment", "symbol": "symbol", "asset": "asset"},
 }
 
@@ -227,6 +228,17 @@ def fetch_funding_history(secrets: dict, exchange: str, start_ms: int, end_ms: i
         if "dydx_address" not in secrets:
             raise CalculatorError("dYdX не подключён (нет секретов)")
         fn = lambda s, e: fetch_dydx(secrets["dydx_address"], secrets["dydx_subaccount_number"], s, e)
+    elif exchange == "xt":
+        from funding_report import fetch_xt, fetch_xt_open_funding, xt_open_times
+
+        if "xt_api_key" not in secrets:
+            raise CalculatorError("XT.COM не подключена")
+        if symbol:
+            symbol = symbol.upper()
+            positions = xt_open_times(secrets)
+            if symbol in positions:
+                return fetch_xt_open_funding(secrets, symbol, start_ms, end_ms, positions[symbol])
+        return fetch_xt(secrets, start_ms, end_ms, symbol)
     elif exchange == "htx":
         if "htx_api_key" not in secrets:
             raise CalculatorError("HTX не подключён (нет секретов)")
@@ -349,6 +361,14 @@ def list_open_symbols(secrets: dict) -> dict:
         except Exception as e:
             print(f"[calculator] HTX open symbols error: {e}")
 
+    if "xt_api_key" in secrets:
+        from funding_report import xt_open_times
+
+        try:
+            result["xt"] = sorted(xt_open_times(secrets))
+        except Exception as error:
+            print(f"[calculator/xt] {error}")
+
     return result
 
 
@@ -368,6 +388,8 @@ def list_connected_exchanges(secrets: dict) -> list:
         keys.append("dydx")
     if "htx_api_key" in secrets:
         keys.append("htx")
+    if "xt_api_key" in secrets:
+        keys.append("xt")
     return keys
 
 

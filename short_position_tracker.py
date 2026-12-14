@@ -130,7 +130,7 @@ QTY_TOLERANCE = 0.01
 # фандинг-отчётах/алертах, только в поиске спот-цены.
 _SPOT_EXCHANGE_LABELS = {
     "bybit": "Bybit", "gate": "Gate",
-    "kucoin": "KuCoin", "uniswap": "Uniswap",
+    "kucoin": "KuCoin", "uniswap": "Uniswap", "xt": "XT.COM",
 }
 
 
@@ -312,6 +312,24 @@ def _fetch_kucoin_open_shorts(secrets: dict) -> list:
 
 
 # {exchange: (fetch_fn, ключ_секрета_для_проверки_что_биржа_настроена)}
+def _fetch_xt_open_shorts(secrets: dict) -> list:
+    from funding_report import xt_open_shorts
+    from xt_exchange import fetch_contract_sizes
+
+    positions = xt_open_shorts(secrets)
+    sizes = fetch_contract_sizes() if positions else {}
+    result = []
+    for position in positions:
+        symbol = position["symbol"].upper()
+        opened = int(position.get("openTime") or 0) or None
+        result.append({
+            "symbol": symbol, "qty": abs(float(position["positionSize"])) * float(sizes[symbol.lower()]),
+            "price": float(position["entryPrice"]), "entry_time_ms": opened,
+            "time_is_exact": opened is not None,
+        })
+    return result
+
+
 _OPEN_SHORTS_FETCHERS = {
     "aster": (_fetch_aster_open_shorts, "user"),
     "bybit": (_fetch_bybit_open_shorts, "bybit_api_key"),
@@ -320,6 +338,7 @@ _OPEN_SHORTS_FETCHERS = {
     "kucoin": (_fetch_kucoin_open_shorts, "kucoin_api_key"),
     "dydx": (_fetch_dydx_open_shorts, "dydx_address"),
     "htx": (_fetch_htx_open_shorts, "htx_api_key"),
+    "xt": (_fetch_xt_open_shorts, "xt_api_key"),
 }
 
 
@@ -341,7 +360,7 @@ def _already_logged(rows: list, exchange: str, coin_base: str) -> bool:
         if status != "active":
             continue
         exch = row[_COL_EXCHANGE2].strip().lower() if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
-        if exch == exchange and _extract_coin_base(coin) == coin_base:
+        if ({"xt.com": "xt"}.get(exch, exch)) == exchange and _extract_coin_base(coin) == coin_base:
             return True
     return False
 

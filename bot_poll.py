@@ -390,6 +390,7 @@ def send_report_for_period(
             *results.get("dydx",    (None, None)),
             *results.get("htx",     (None, None)),
             ourbit_records=ourbit_records,
+            xt_result=results.get("xt", (None, None)),
         )
         if include_return_metrics:
             if ourbit_records is not None:
@@ -482,6 +483,7 @@ def send_period_report(secrets: dict, chat_id: str, start_ms: int, end_ms: int, 
             *results.get("dydx",    (None, None)),
             *results.get("htx",     (None, None)),
             ourbit_records=ourbit_records,
+            xt_result=results.get("xt", (None, None)),
         )
         if warnings:
             report += "\n\n" + "\n".join(warnings)

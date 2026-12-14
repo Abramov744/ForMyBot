@@ -624,7 +624,7 @@ function fmt(n, digits) {
   return Number(n).toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-const EXCHANGE_LABELS = { aster: 'Aster', bybit: 'Bybit', lighter: 'Lighter', gate: 'Gate', kucoin: 'KuCoin', dydx: 'dYdX', htx: 'HTX', bingx: 'BingX', ourbit: 'OurBit' };
+const EXCHANGE_LABELS = { aster: 'Aster', bybit: 'Bybit', lighter: 'Lighter', gate: 'Gate', kucoin: 'KuCoin', dydx: 'dYdX', htx: 'HTX', bingx: 'BingX', ourbit: 'OurBit', xt: 'XT.COM' };
 
 const BYBIT_PART_LABELS = {
   unified: 'Unified', funding: 'Funding', earn: 'Earn',

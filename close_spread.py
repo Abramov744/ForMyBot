@@ -42,6 +42,10 @@ def _gate_book(symbol, futures, side):
 
 
 def _spot_bids(exchange, coin):
+    if exchange in ("xt", "xt.com"):
+        from xt_exchange import fetch_book
+
+        return fetch_book(f"{coin}_USDT", futures=False)
     if exchange == "bybit":
         return _bybit_book(f"{coin}USDT", "spot", "b")
     if exchange == "gate":
@@ -62,6 +66,10 @@ def _spot_bids(exchange, coin):
 
 
 def _short_asks(exchange, symbol):
+    if exchange == "xt":
+        from xt_exchange import fetch_book
+
+        return fetch_book(symbol, futures=True)
     if exchange == "ourbit":
         book = _get(f"{OURBIT_FUTURES_BASE_URL}/api/v1/contract/depth/{symbol}",
                     {"limit": 100}, _get_ourbit_proxies())
@@ -94,7 +102,11 @@ def _short_asks(exchange, symbol):
 
 def _short_book_unit(exchange, symbol):
     """Количество монет в единице объёма фьючерсного стакана."""
-    if exchange == "gate":
+    if exchange == "xt":
+        from xt_exchange import fetch_contract_size
+
+        multiplier = float(fetch_contract_size(symbol))
+    elif exchange == "gate":
         multiplier = _fetch_gate_contract_multiplier(symbol, strict=True)
     elif exchange == "htx":
         multiplier = _fetch_htx_contract_size(symbol, strict=True)

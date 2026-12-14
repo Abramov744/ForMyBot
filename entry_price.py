@@ -75,7 +75,7 @@ _QUOTE_SUFFIXES = ("USDT", "USDC", "USD", "BUSD")
 
 
 def _base_asset(exchange: str, symbol: str) -> str:
-    if exchange == "gate" and "_" in symbol:
+    if exchange in ("gate", "xt") and "_" in symbol:
         return symbol.split("_")[0]
     if exchange == "lighter":
         return symbol  # у Lighter symbol уже "голый" базовый актив
@@ -406,6 +406,19 @@ def _htx_position_entry(secrets: dict, symbol: str) -> dict | None:
     return None
 
 
+def _xt_position_entry(secrets: dict, symbol: str) -> dict | None:
+    from funding_report import xt_open_shorts
+    from xt_exchange import fetch_contract_size
+
+    for position in xt_open_shorts(secrets):
+        if position["symbol"].upper() == symbol.upper():
+            opened = int(position.get("openTime") or 0) or None
+            return {"qty": abs(float(position["positionSize"])) * float(fetch_contract_size(symbol)),
+                    "price": float(position["entryPrice"]), "entry_time_ms": opened,
+                    "time_is_exact": opened is not None}
+    return None
+
+
 _POSITION_ENTRY_FETCHERS = {
     "aster": _aster_position_entry,
     "bybit": _bybit_position_entry,
@@ -414,6 +427,7 @@ _POSITION_ENTRY_FETCHERS = {
     "kucoin": _kucoin_position_entry,
     "dydx": _dydx_position_entry,
     "htx": _htx_position_entry,
+    "xt": _xt_position_entry,
 }
 
 
@@ -430,6 +444,11 @@ def _infer_open_time_via_funding(secrets: dict, exchange: str, symbol: str) -> i
     elif exchange == "gate":
         fn = lambda s, e: fetch_gate(secrets["gate_api_key"], secrets["gate_api_secret"], s, e)
         time_field, time_unit = "time", "s"
+    elif exchange == "xt":
+        from funding_report import fetch_xt_open_funding
+
+        records = fetch_xt_open_funding(secrets, symbol, lookback_start_ms, now_ms)
+        return min((record["time_ms"] for record in records), default=None)
     elif exchange == "lighter":
         fn = lambda s, e: fetch_lighter(secrets["lighter_account_index"], secrets["lighter_auth_token"], s, e)
         time_field, time_unit = "timestamp", "s"
@@ -881,7 +900,14 @@ def _fetch_uniswap_spot_trades_all_quotes(secrets: dict, base_asset: str, start_
     return dict(by_quote)
 
 
+def _fetch_xt_spot_trades(secrets, symbol, start_ms, end_ms, side):
+    from xt_exchange import credentials_from_secrets, fetch_spot_trades
+
+    return fetch_spot_trades(credentials_from_secrets(secrets), symbol, start_ms, end_ms, side)
+
+
 _SPOT_TRADE_FETCHERS = {
+    "xt": (_fetch_xt_spot_trades, lambda base, quote: f"{base}_{quote}".lower()),
     "bybit": (lambda secrets, symbol, s, e, side: _fetch_bybit_spot_trades(secrets, symbol, s, e, side), lambda base, quote: f"{base}{quote}"),
     "gate":  (lambda secrets, symbol, s, e, side: _fetch_gate_spot_trades(secrets, symbol, s, e, side), lambda base, quote: f"{base}_{quote}"),
     "kucoin": (lambda secrets, symbol, s, e, side: _fetch_kucoin_spot_trades(secrets, symbol, s, e, side), lambda base, quote: f"{base}-{quote}"),
@@ -903,6 +929,7 @@ _SPOT_EXCHANGE_SECRET_KEY = {
     "gate": "gate_api_key",
     "kucoin": "kucoin_api_key",
     "htx": "htx_api_key",
+    "xt": "xt_api_key",
     "bingx": "bingx_api_key",
     "ourbit": "ourbit_api_key",
 }

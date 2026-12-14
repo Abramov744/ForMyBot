@@ -121,7 +121,7 @@ LIQUIDATION_ALERT_THRESHOLD = float(os.environ.get("LIQUIDATION_ALERT_THRESHOLD"
 
 _LABELS = {
     "aster": "Aster", "bybit": "Bybit", "gate": "Gate",
-    "kucoin": "KuCoin", "lighter": "Lighter", "dydx": "dYdX", "htx": "HTX",
+    "kucoin": "KuCoin", "lighter": "Lighter", "dydx": "dYdX", "htx": "HTX", "xt": "XT.COM",
 }
 
 
@@ -315,6 +315,22 @@ def _htx_liquidation_positions(secrets: dict) -> list:
 # модуля (Lighter добавлен 06.10.2026, с оговоркой про непроверенность поля;
 # dYdX добавлен позже — единственная биржа, где цена ликвидации не поле
 # ответа, а вычисляется по официальной формуле, см. докстринг модуля).
+def _xt_liquidation_positions(secrets: dict) -> list:
+    from funding_report import xt_open_shorts
+    from xt_exchange import credentials_from_secrets, fetch_liquidation_prices
+
+    positions = xt_open_shorts(secrets)
+    prices = fetch_liquidation_prices(credentials_from_secrets(secrets)) if positions else {}
+    result = []
+    for position in positions:
+        symbol = position["symbol"].upper()
+        liquidation = prices.get((symbol, "SHORT"), 0)
+        if liquidation > 0:
+            result.append({"symbol": symbol, "entry_price": float(position["entryPrice"]),
+                           "mark_price": float(position["markPrice"]), "liq_price": liquidation})
+    return result
+
+
 _LIQUIDATION_POSITION_FETCHERS = {
     "bybit": (_bybit_liquidation_positions, "bybit_api_key"),
     "aster": (_aster_liquidation_positions, "user"),
@@ -323,6 +339,7 @@ _LIQUIDATION_POSITION_FETCHERS = {
     "lighter": (_lighter_liquidation_positions, "lighter_account_index"),
     "dydx": (_dydx_liquidation_positions, "dydx_address"),
     "htx": (_htx_liquidation_positions, "htx_api_key"),
+    "xt": (_xt_liquidation_positions, "xt_api_key"),
 }
 
 

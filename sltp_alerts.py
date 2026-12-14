@@ -619,7 +619,15 @@ def _htx_close_price(secrets: dict, symbol: str) -> float | None:
 # через GET /api/v1/trades (найден после реального случая: закрытие позиции
 # ANSEM не записало AE, потому что раньше Lighter был вовсе не включён в
 # этот словарь — считалось, что документированного эндпоинта нет).
+def _xt_close_price(secrets, symbol):
+    from xt_exchange import credentials_from_secrets, fetch_close_price
+
+    since = int((time.time() - CLOSE_PRICE_LOOKBACK_MINUTES * 60) * 1000)
+    return fetch_close_price(credentials_from_secrets(secrets), symbol, since)
+
+
 _CLOSE_PRICE_FETCHERS = {
+    "xt": _xt_close_price,
     "bybit": _bybit_close_price,
     "aster": _aster_close_price,
     "gate": _gate_close_price,

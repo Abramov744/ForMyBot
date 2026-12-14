@@ -1341,6 +1341,18 @@ def fetch_all_balances(secrets: dict) -> dict:
         # OurBit пока только спот-нога (см. README) — тот же случай, что BingX.
         _try("ourbit", lambda: fetch_ourbit_balance(secrets["ourbit_api_key"], secrets["ourbit_api_secret"]))
 
+    if "xt_api_key" in secrets:
+        from xt_exchange import credentials_from_secrets, fetch_futures_wallet, fetch_spot_prices, fetch_spot_wallet
+
+        credentials = credentials_from_secrets(secrets)
+        _try_spot_futures(
+            "xt",
+            lambda: sum(float(item["walletBalance"]) for item in fetch_futures_wallet(credentials)
+                        if item["coin"].upper() in ("USDT", "USDC")),
+            lambda: fetch_spot_wallet(credentials),
+            fetch_spot_prices,
+        )
+
     wallet_secrets = load_wallet_secrets()
     aave_result = None
     if wallet_secrets:
@@ -1363,7 +1375,7 @@ def fetch_all_balances(secrets: dict) -> dict:
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
 "gate": "Gate", "kucoin": "KuCoin", "dydx": "dYdX",
-    "htx": "HTX", "bingx": "BingX", "ourbit": "OurBit",
+    "htx": "HTX", "bingx": "BingX", "ourbit": "OurBit", "xt": "XT.COM",
 }
 _BYBIT_PART_LABELS = {
     "unified": "Unified", "funding": "Funding", "earn": "Earn",

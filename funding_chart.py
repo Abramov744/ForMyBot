@@ -102,7 +102,7 @@ from funding_alerts import (
 
 EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
-"gate": "Gate", "dydx": "dYdX", "ourbit": "OurBit",
+"gate": "Gate", "dydx": "dYdX", "ourbit": "OurBit", "xt": "XT.COM",
 }
 # Кислотная неоновая палитра — тёмный фон + свечение линий, см. build_positions_apr_chart.
 # Базовый цвет биржи — используется для ПЕРВОЙ (по алфавиту символа) открытой
@@ -340,6 +340,22 @@ def _collect_series(open_results: dict) -> dict:
                 if points:
                     series[("dydx", symbol)] = [(t, r, DYDX_FUNDING_INTERVAL_HOURS) for t, r in points]
 
+        elif exchange == "xt":
+            from xt_exchange import fetch_rate_history
+
+            first = {}
+            for record in records:
+                symbol, timestamp = record["symbol"], record["time_ms"]
+                first[symbol] = min(first.get(symbol, timestamp), timestamp)
+            for symbol, timestamp in first.items():
+                try:
+                    points = fetch_rate_history(symbol, max(timestamp - 60_000, cutoff_ms), now_ms)
+                except Exception as error:
+                    print(f"[chart/xt] История ставок {symbol} недоступна: {error}")
+                    continue
+                if points:
+                    series[(exchange, symbol)] = sorted(points)
+
         elif exchange == "ourbit":
             by_symbol = defaultdict(dict)
             for record in records:
@@ -572,6 +588,7 @@ _PERIOD_INCOME_FIELDS = {
     "gate":    ("change",  "time",             "s"),
     "kucoin":  ("funding", "timePoint",        "ms"),
     "ourbit": ("income", "time_ms", "ms"),
+    "xt": ("income", "time_ms", "ms"),
 }
 
 PROFIT_COLOR = "#39ff14"      # прибыльный день / рост накопительного итога — цвет "плюс", не привязан к конкретной бирже (просто переиспользован кислотный зелёный из EXCHANGE_COLORS)

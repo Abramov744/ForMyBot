@@ -83,7 +83,7 @@ MARGIN_ALERT_THRESHOLD = float(os.environ.get("MARGIN_ALERT_THRESHOLD", "0.70"))
 
 _OURBIT_MARGIN_ALERT_THRESHOLD = 0.80
 
-_LABELS = {"gate": "Gate", "lighter": "Lighter", "dydx": "dYdX", "htx": "HTX"}
+_LABELS = {"gate": "Gate", "lighter": "Lighter", "dydx": "dYdX", "htx": "HTX", "xt": "XT.COM"}
 
 
 def _gate_margin_snapshot(secrets: dict, settle: str = "usdt") -> list:
@@ -217,11 +217,33 @@ def _ourbit_margin_snapshot(secrets: dict) -> list:
     return snapshot
 
 
+def _xt_margin_snapshot(secrets: dict) -> list:
+    from funding_report import _cached_raw_positions
+    from xt_exchange import credentials_from_secrets, fetch_contract_sizes, fetch_futures_wallet, fetch_positions
+
+    credentials = credentials_from_secrets(secrets)
+    positions = _cached_raw_positions("xt:linear", lambda: fetch_positions(credentials))
+    positions = [position for position in positions if position["symbol"].lower().endswith("_usdt")
+                 and position["contractType"] == "PERPETUAL" and float(position["positionSize"])]
+    if not positions:
+        return []
+    sizes = fetch_contract_sizes()
+    pnl = 0.0
+    for position in positions:
+        quantity = abs(float(position["positionSize"])) * float(sizes[position["symbol"].lower()])
+        direction = -1 if position["positionSide"].upper() == "SHORT" else 1
+        pnl += (float(position["markPrice"]) - float(position["entryPrice"])) * quantity * direction
+    wallet = fetch_futures_wallet(credentials)
+    margin = sum(float(item["walletBalance"]) for item in wallet if item["coin"].upper() == "USDT")
+    return [{"currency": "USDT", "margin_base": margin, "unrealized": pnl}] if margin > 0 else []
+
+
 _MARGIN_FETCHERS = {
     "gate": (_gate_margin_snapshot, "gate_api_key"),
     "lighter": (_lighter_margin_snapshot, "lighter_account_index"),
     "dydx": (_dydx_margin_snapshot, "dydx_address"),
     "htx": (_htx_margin_snapshot, "htx_api_key"),
+    "xt": (_xt_margin_snapshot, "xt_api_key"),
 }
 
 

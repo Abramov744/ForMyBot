@@ -123,7 +123,7 @@ from funding_report import (
 _EXACT_TIME_EXCHANGES = ("bybit", "kucoin", "dydx", "htx")
 # Биржи без точного времени — старт периода берётся по OPEN_POSITIONS_LOOKBACK_DAYS.
 _CONTINUOUS_EXCHANGES = ("aster", "lighter")
-SUPPORTED_EXCHANGES = _EXACT_TIME_EXCHANGES + _CONTINUOUS_EXCHANGES + ("gate",)
+SUPPORTED_EXCHANGES = _EXACT_TIME_EXCHANGES + _CONTINUOUS_EXCHANGES + ("gate", "xt")
 
 # Данные начинаются с этой строки (см. структуру таблицы: строки 1-7 —
 # инструкции/заголовки/шапка). Верхняя граница диапазона не задаётся —
@@ -214,6 +214,7 @@ def read_active_sheet_pairs():
             exchange = str(future or "").strip().lower()
             if exchange in ("aurbit", "orbit"):
                 exchange = "ourbit"
+            exchange = "xt" if exchange == "xt.com" else exchange
             key = (exchange, _extract_coin_base(str(coin)))
             pairs[key].append((number, str(spot or "").strip().lower().removesuffix(" spot"), qty, short_entry, short_margin))
     return pairs
@@ -300,6 +301,14 @@ def build_open_symbol_index(secrets: dict) -> dict:
         except Exception as e:
             print(f"[sheets_sync/htx] Не удалось получить открытые позиции: {e}", flush=True)
 
+    if "xt_api_key" in secrets:
+        from funding_report import xt_open_times
+
+        try:
+            index["xt"] = xt_open_times(secrets)
+        except Exception as error:
+            print(f"[sheets_sync/xt] Не удалось получить открытые шорты: {error}", flush=True)
+
     return index
 
 
@@ -381,6 +390,7 @@ def sync_once(secrets: dict) -> None:
             str(row[_COL_EXCHANGE2]).strip().lower()
             if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
         )
+        exchange_raw = "xt" if exchange_raw == "xt.com" else exchange_raw
         if exchange_raw in ("ourbit", "aurbit", "orbit"):
             continue  # Публичная оценка OurBit уже рассчитана по строке выше.
         if exchange_raw not in SUPPORTED_EXCHANGES:
@@ -401,6 +411,13 @@ def sync_once(secrets: dict) -> None:
                 value = float(position_data)
                 if not math.isfinite(value):
                     raise ValueError("Gate вернула некорректное значение pnl_fund")
+            elif exchange_raw == "xt":
+                from funding_report import fetch_xt_open_funding
+                from ourbit_daily_funding import _sheet_time_ms
+
+                opened = position_data or _sheet_time_ms(row[2])
+                records = fetch_xt_open_funding(secrets, symbol, opened, int(time.time() * 1000), opened)
+                value = sum(record["income"] for record in records)
             else:
                 value = compute_funding_total(secrets, exchange_raw, symbol, position_data)
         except Exception as e:
@@ -488,7 +505,7 @@ def record_position_close(
         if status != "active":
             continue
         exchange_raw = row[_COL_EXCHANGE2].strip().lower() if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
-        if exchange_raw != exchange:
+        if {"xt.com": "xt"}.get(exchange_raw, exchange_raw) != exchange:
             continue
         if _extract_coin_base(coin) == target_base:
             matches.append(row_number)
