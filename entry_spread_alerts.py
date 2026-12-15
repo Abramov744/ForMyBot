@@ -26,6 +26,30 @@ def _json(response):
     return response.json()
 
 
+def _send_coin_alert(secrets, coin, spreads):
+    lines = [f"🔔 {coin} · спред входа на 300 USDT"]
+    for (spot, short), amount in sorted(spreads.items(), key=lambda item: (-item[1], item[0])):
+        lines.append(f"{spot} → {short}: {amount:+.2f} USDT")
+    text = "\n".join(lines)
+    token, chat_ids = secrets["telegram_token"], secrets["telegram_chat_ids"]
+    if len(text.encode("utf-16-le")) // 2 <= 4096:
+        send_telegram_broadcast(token, chat_ids, text)
+        return
+    # Telegram ограничивает длину текста. Один файл сохраняет все строки
+    # для монеты в одном уведомлении даже при большом числе пар.
+    for chat_id in chat_ids:
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": chat_id, "caption": lines[0]},
+                files={"document": (f"{coin}-spreads.txt", text.encode("utf-8"), "text/plain")},
+                timeout=30,
+            )
+            response.raise_for_status()
+        except requests.RequestException as error:
+            print(f"[entry_spread/{coin}] Не удалось отправить список ({type(error).__name__})", flush=True)
+
+
 def check_entry_spreads(secrets, state, session, scanner_url):
     favorites = _json(session.get(f"{scanner_url}/api/favorites", timeout=10, allow_redirects=False))["funding"]
     coins = {coin for coin in favorites if isinstance(coin, str) and re.fullmatch(r"[A-Z0-9]{1,20}", coin)}
@@ -39,6 +63,8 @@ def check_entry_spreads(secrets, state, session, scanner_url):
             print(f"[entry_spread/{coin}] Сканер недоступен ({type(error).__name__})", flush=True)
             continue
 
+        spreads = {}
+        notified = set()
         for pair in data["pairs"]:
             key = (coin, pair["spotExchange"], pair["quote"], pair["futuresExchange"], pair["futuresSymbol"])
             spread = pair["spreadPct"]
@@ -49,19 +75,15 @@ def check_entry_spreads(secrets, state, session, scanner_url):
                 continue
             if key in state:
                 continue
-            rate = pair.get("fundingRate")
-            rate_note = f"\nПрогноз funding: {rate:+.4%} за выплату" if rate is not None else ""
-            quote = pair["quote"]
-            send_telegram_broadcast(
-                secrets["telegram_token"], secrets["telegram_chat_ids"],
-                f"🔔 {coin} · спред входа {spread:+.2f}% ({pair['spreadUsdt']:+.2f} USDT)\n"
-                f"Спот: купить на 300 USDT · {pair['spotExchange']} ({quote}) · "
-                f"{pair['spotPrice']:.8g}\n"
-                f"Фьючерс: открыть шорт · {pair.get('futuresLabel') or pair['futuresExchange']} "
-                f"{pair['futuresSymbol']} · {pair['futuresPrice']:.8g}\n"
-                f"Объём обеих ног: {pair['quantity']:.8g} {coin} · без комиссий{rate_note}",
-            )
-            state.add(key)
+            amount = pair["spreadUsdt"]
+            if amount is None or not isfinite(amount):
+                continue
+            exchanges = (pair["spotExchange"], pair.get("futuresLabel") or pair["futuresExchange"])
+            spreads[exchanges] = max(spreads.get(exchanges, amount), amount)
+            notified.add(key)
+        if spreads:
+            _send_coin_alert(secrets, coin, spreads)
+            state.update(notified)
 
 
 def entry_spread_alert_loop(secrets):
