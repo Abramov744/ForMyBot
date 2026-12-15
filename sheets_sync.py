@@ -319,6 +319,10 @@ def match_symbol(exchange: str, coin_base: str, open_symbol_index: dict) -> tupl
     """
     symbols_on_exchange = open_symbol_index.get(exchange, {})
     matches = [sym for sym in symbols_on_exchange if _base_asset(exchange, sym) == coin_base]
+    if exchange == "xt" and not matches:
+        # В ручной строке B может быть символ контракта, а не только монета.
+        ticker = re.sub(r"[\s_/-]+", "", coin_base)
+        matches = [sym for sym in symbols_on_exchange if sym.replace("_", "") == ticker]
     if len(matches) == 1:
         return matches[0], "ok"
     if len(matches) == 0:
@@ -397,6 +401,11 @@ def sync_once(secrets: dict) -> None:
             skipped.append((row_number, coin, exchange_raw, "биржа не поддерживается ботом"))
             continue
 
+        if exchange_raw == "xt" and exchange_raw not in open_symbol_index:
+            reason = ("не удалось получить список открытых шортов XT"
+                      if "xt_api_key" in secrets else "ключ XT не настроен")
+            skipped.append((row_number, coin, exchange_raw, reason))
+            continue
         coin_base = _extract_coin_base(coin)
         symbol, reason = match_symbol(exchange_raw, coin_base, open_symbol_index)
         if symbol is None:
@@ -415,7 +424,10 @@ def sync_once(secrets: dict) -> None:
                 from funding_report import fetch_xt_open_funding
                 from ourbit_daily_funding import _sheet_time_ms
 
-                opened = position_data or _sheet_time_ms(row[2])
+                try:
+                    opened = position_data or _sheet_time_ms(row[2])
+                except (IndexError, TypeError, ValueError, OverflowError) as error:
+                    raise ValueError(f"не удалось прочитать время открытия из D{row_number}") from error
                 records = fetch_xt_open_funding(secrets, symbol, opened, int(time.time() * 1000), opened)
                 value = sum(record["income"] for record in records)
             else:

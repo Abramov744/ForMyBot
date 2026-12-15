@@ -115,6 +115,7 @@ from sheets_sync import (
     _FIRST_DATA_ROW,
     _extract_coin_base,
     _open_worksheet,
+    match_symbol,
 )
 
 # Допуск на расхождение объёма шорта и спот-покупки — согласовано с
@@ -360,7 +361,14 @@ def _already_logged(rows: list, exchange: str, coin_base: str) -> bool:
         if status != "active":
             continue
         exch = row[_COL_EXCHANGE2].strip().lower() if len(row) > _COL_EXCHANGE2 and row[_COL_EXCHANGE2] else ""
-        if ({"xt.com": "xt"}.get(exch, exch)) == exchange and _extract_coin_base(coin) == coin_base:
+        if ("xt" if exch == "xt.com" else exch) != exchange:
+            continue
+        label = _extract_coin_base(coin)
+        if exchange == "xt":
+            symbol, _ = match_symbol("xt", label, {"xt": {f"{coin_base}_USDT": None}})
+            if symbol is not None:
+                return True
+        elif label == coin_base:
             return True
     return False
 
