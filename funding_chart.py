@@ -524,9 +524,12 @@ def build_positions_apr_chart(open_results: dict) -> str | None:
     ax.set_facecolor(CHART_BG_COLOR)
 
     for (exchange, symbol), points in sorted(series.items()):
-        held = _step_hold_on_grid(points, grid)
+        # Один недавний settlement XT может попасть между отметками сетки.
+        # Добавляем фактические точки XT, чтобы ряд не исчез при проекции.
+        plot_grid = sorted(set(grid) | {point[0] for point in points}) if exchange == "xt" else grid
+        held = _step_hold_on_grid(points, plot_grid)
         xs, ys = [], []
-        for gt, held_point in zip(grid, held):
+        for gt, held_point in zip(plot_grid, held):
             if held_point is None:
                 continue  # позиции ещё не было на этот момент — разрыв линии, не ноль
             _, rate, interval_hours = held_point

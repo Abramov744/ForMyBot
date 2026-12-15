@@ -101,13 +101,38 @@ def fetch_predicted_rate(symbol):
 
 
 def fetch_rate_history(symbol, start_ms, end_ms):
-    def get_window(start, end):
-        return _get(_FUTURES, "/future/market/v1/public/q/funding-rate-record", {
-            "symbol": symbol.lower(), "startTime": start, "endTime": end - 1, "limit": 200,
-        }), "createdTime"
-    return [(int(item["createdTime"]), float(item["fundingRate"]), float(item["collectionInternal"]) / 3600)
-            for item in _window_records(get_window, start_ms, end_ms)
-            if float(item["collectionInternal"]) > 0]
+    if start_ms >= end_ms:
+        return []
+    params = {"symbol": symbol.lower(), "limit": 200}
+    points = {}
+    oldest_seen = None
+    while True:
+        data = _get(_FUTURES, "/future/market/v1/public/q/funding-rate-record", params)
+        items = data["items"]
+        if not items:
+            break
+
+        oldest = min(items, key=lambda item: int(item["createdTime"]))
+        oldest_ms = int(oldest["createdTime"])
+        if oldest_seen is not None and oldest_ms >= oldest_seen:
+            print(f"[XT/chart] История ставок {symbol} повторяет предыдущую страницу.", flush=True)
+            break
+        for item in items:
+            timestamp = int(item["createdTime"])
+            interval_seconds = float(item.get("collectionInternal") or 0)
+            if start_ms <= timestamp < end_ms and interval_seconds > 0:
+                points[timestamp] = (float(item["fundingRate"]), interval_seconds / 3600)
+
+        if oldest_ms <= start_ms or not data.get("hasNext"):
+            break
+        cursor = oldest.get("id")
+        if cursor is None:
+            print(f"[XT/chart] Для {symbol} отсутствует ID следующей страницы.", flush=True)
+            break
+        params = {**params, "id": cursor}
+        oldest_seen = oldest_ms
+
+    return [(timestamp, *points[timestamp]) for timestamp in sorted(points)]
 
 
 def fetch_closed_positions(credentials, start_ms, end_ms, symbol=None):
