@@ -892,7 +892,35 @@ _PRICE_FETCHERS = {
 # (pnl_positions_fetcher, margin_base_fetcher); структура рассчитана на
 # дальнейшее расширение на другие биржи без переделки build_predicted_
 # rates_report.
+def _xt_margin_base(secrets: dict) -> float:
+    from xt_exchange import credentials_from_secrets, usdt_wallet_margin
+
+    return usdt_wallet_margin(credentials_from_secrets(secrets))
+
+
+def _xt_margin_pnl_positions(secrets: dict) -> list:
+    from funding_report import xt_open_shorts
+    from xt_exchange import fetch_contract_sizes, position_pnl
+
+    positions = xt_open_shorts(secrets)
+    sizes = fetch_contract_sizes() if positions else {}
+    result = []
+    for position in positions:
+        symbol = position["symbol"]
+        size = sizes.get(symbol.lower())
+        if size is None:
+            continue
+        result.append({
+            "symbol": symbol.upper(),
+            "entry_price": float(position["entryPrice"]),
+            "mark_price": float(position["markPrice"]),
+            "pnl_dollar": position_pnl(position, size),
+        })
+    return result
+
+
 _MARGIN_PNL_FETCHERS = {
+    "xt": (_xt_margin_pnl_positions, _xt_margin_base),
     "gate": (_gate_margin_pnl_positions, _gate_margin_base),
     "lighter": (_lighter_margin_pnl_positions, _lighter_margin_base),
     "dydx": (_dydx_margin_pnl_positions, _dydx_margin_base),
@@ -1090,6 +1118,14 @@ def build_predicted_rates_report(secrets: dict) -> str:
                 return ""
             entry, mark = info["entry_price"], info["mark_price"]
             pnl_dollar = info.get("pnl_dollar")
+            if exchange == "xt" and pnl_dollar is not None and not (
+                margin_base is not None and isfinite(margin_base) and margin_base > 0
+            ):
+                emoji = "🟢" if pnl_dollar >= 0 else "🔴"
+                liq = liq_by_symbol.get(symbol)
+                liq_part = f" (ликвидация {liq:g})" if liq is not None else ""
+                return f"\n   {emoji} PnL: {pnl_dollar:+.2f} USDT (маржа недоступна) — цена: {mark:g}{liq_part}"
+
             if exchange in _MARGIN_PNL_FETCHERS and pnl_dollar is not None and margin_base:
                 # % от поддерживаемой маржи счёта, а не от цены входа —
                 # явная просьба пользователя: при плече небольшое

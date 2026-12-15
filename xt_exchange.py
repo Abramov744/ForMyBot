@@ -165,6 +165,17 @@ def fetch_futures_wallet(credentials):
     return _get(_FUTURES, "/future/user/v1/balance/list", credentials=credentials)
 
 
+def usdt_wallet_margin(credentials):
+    return sum(float(item["walletBalance"]) for item in fetch_futures_wallet(credentials)
+               if item["coin"].upper() == "USDT")
+
+
+def position_pnl(position, contract_size):
+    quantity = abs(float(position["positionSize"])) * float(contract_size)
+    direction = -1 if position["positionSide"].upper() == "SHORT" else 1
+    return (float(position["markPrice"]) - float(position["entryPrice"])) * quantity * direction
+
+
 def fetch_liquidation_prices(credentials):
     data = _get(_FUTURES, "/future/user/v1/position/break-list", credentials=credentials)
     return {(item["symbol"].upper(), item["positionSide"].upper()): float(item["breakPrice"])

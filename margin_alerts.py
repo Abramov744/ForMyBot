@@ -81,7 +81,7 @@ from sheets_sync import read_active_sheet_pairs
 MARGIN_CHECK_INTERVAL_MINUTES = float(os.environ.get("MARGIN_CHECK_INTERVAL_MINUTES", "5"))
 MARGIN_ALERT_THRESHOLD = float(os.environ.get("MARGIN_ALERT_THRESHOLD", "0.70"))
 
-_OURBIT_MARGIN_ALERT_THRESHOLD = 0.80
+_MARGIN_ALERT_THRESHOLDS = {"ourbit": 0.80, "xt": 0.80}
 
 _LABELS = {"gate": "Gate", "lighter": "Lighter", "dydx": "dYdX", "htx": "HTX", "xt": "XT.COM"}
 
@@ -219,7 +219,9 @@ def _ourbit_margin_snapshot(secrets: dict) -> list:
 
 def _xt_margin_snapshot(secrets: dict) -> list:
     from funding_report import _cached_raw_positions
-    from xt_exchange import credentials_from_secrets, fetch_contract_sizes, fetch_futures_wallet, fetch_positions
+    from xt_exchange import (
+        credentials_from_secrets, fetch_contract_sizes, fetch_positions, position_pnl, usdt_wallet_margin,
+    )
 
     credentials = credentials_from_secrets(secrets)
     positions = _cached_raw_positions("xt:linear", lambda: fetch_positions(credentials))
@@ -228,13 +230,8 @@ def _xt_margin_snapshot(secrets: dict) -> list:
     if not positions:
         return []
     sizes = fetch_contract_sizes()
-    pnl = 0.0
-    for position in positions:
-        quantity = abs(float(position["positionSize"])) * float(sizes[position["symbol"].lower()])
-        direction = -1 if position["positionSide"].upper() == "SHORT" else 1
-        pnl += (float(position["markPrice"]) - float(position["entryPrice"])) * quantity * direction
-    wallet = fetch_futures_wallet(credentials)
-    margin = sum(float(item["walletBalance"]) for item in wallet if item["coin"].upper() == "USDT")
+    pnl = sum(position_pnl(position, sizes[position["symbol"].lower()]) for position in positions)
+    margin = usdt_wallet_margin(credentials)
     return [{"currency": "USDT", "margin_base": margin, "unrealized": pnl}] if margin > 0 else []
 
 
@@ -293,9 +290,9 @@ def check_margin_alerts(secrets: dict, state: dict) -> None:
             margin_base = item["margin_base"]
             pct = (-unrealized / margin_base) if unrealized < 0 and margin_base > 0 else 0.0
             was_triggered = state.get(key, False)
-            threshold = _OURBIT_MARGIN_ALERT_THRESHOLD if position else MARGIN_ALERT_THRESHOLD
+            threshold = _MARGIN_ALERT_THRESHOLDS.get(exchange, MARGIN_ALERT_THRESHOLD)
             is_triggered = unrealized < 0 and (
-                pct >= threshold or (position is not None and isclose(pct, threshold, abs_tol=1e-12, rel_tol=0))
+                pct >= threshold or (exchange in _MARGIN_ALERT_THRESHOLDS and isclose(pct, threshold, abs_tol=1e-12, rel_tol=0))
             )
 
             if is_triggered and not was_triggered:
@@ -329,7 +326,7 @@ def margin_alert_loop(secrets: dict | None = None) -> None:
     state: dict = {}
     interval_s = max(30.0, MARGIN_CHECK_INTERVAL_MINUTES * 60)
     print(f"[margin] Запущен цикл проверки маржи каждые "
-          f"{MARGIN_CHECK_INTERVAL_MINUTES:.0f} мин, порог {MARGIN_ALERT_THRESHOLD:.0%}, OurBit — {_OURBIT_MARGIN_ALERT_THRESHOLD:.0%}.", flush=True)
+          f"{MARGIN_CHECK_INTERVAL_MINUTES:.0f} мин, порог {MARGIN_ALERT_THRESHOLD:.0%}, OurBit и XT.COM — {_MARGIN_ALERT_THRESHOLDS['xt']:.0%}.", flush=True)
 
     while True:
         try:
