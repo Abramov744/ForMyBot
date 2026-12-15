@@ -33,7 +33,7 @@ def _get(host, path, params=None, credentials=None):
     payload = response.json()
     code = payload.get("rc" if host == _SPOT else "returnCode")
     if str(code) != "0":
-        raise RuntimeError(f"XT API code={code!r}")
+        raise RuntimeError(f"XT {path}: API code={code!r}")
     return payload["result"]
 
 
@@ -87,7 +87,7 @@ def fetch_funding(credentials, start_ms, end_ms, symbol=None):
         params = {"startTime": start, "endTime": end - 1, "limit": 100}
         if symbol is not None:
             params["symbol"] = symbol.lower()
-        data = _get(_FUTURES, "/future/user/v1/balance/funding-rate/list", params, credentials)
+        data = _get(_FUTURES, "/future/user/v1/balance/funding-rate-list", params, credentials)
         return data, "createdTime"
     return [{"symbol": item["symbol"].upper(), "income": float(item["cast"]),
              "asset": item["coin"].upper(), "time_ms": int(item["createdTime"]),
