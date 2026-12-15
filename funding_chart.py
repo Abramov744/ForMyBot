@@ -11,7 +11,7 @@
     биржи (EXCHANGE_COLORS, как и раньше — не меняет уже привычную
     ассоциацию цвета с биржей для частого случая одной позиции), а
     вторая и далее позиции на ТОЙ ЖЕ бирже — следующий цвет из общего
-    пула EXTRA_SERIES_COLORS (см. его докстринг), чтобы несколько
+    пула ярких цветов, чтобы несколько
     одновременно открытых позиций на одной бирже (например, две на
     Lighter) не сливались в одну линию на графике.
   - По оси X — время (UTC), от даты открытия САМОЙ РАННЕЙ из всех сейчас
@@ -78,7 +78,9 @@ None, и вызывающий код (bot_poll.py) не станет прикл�
 
 import time
 from collections import defaultdict
+from colorsys import hsv_to_rgb
 from datetime import datetime, timedelta, timezone
+from itertools import count
 
 import requests
 
@@ -104,42 +106,32 @@ EXCHANGE_LABELS = {
     "aster": "Aster", "bybit": "Bybit", "lighter": "Lighter",
 "gate": "Gate", "dydx": "dYdX", "ourbit": "OurBit", "xt": "XT.COM",
 }
-# Кислотная неоновая палитра — тёмный фон + свечение линий, см. build_positions_apr_chart.
-# Базовый цвет биржи — используется для ПЕРВОЙ (по алфавиту символа) открытой
-# позиции на этой бирже; вторая и далее позиции на той же бирже берут цвет из
-# EXTRA_SERIES_COLORS ниже (см. его докстринг).
+# Для первой линии известной биржи сохраняем её цвет.
 EXCHANGE_COLORS = {
-    "aster":   "#00f0ff",  # кислотный циан
-    "bybit":   "#faff00",  # кислотный жёлтый
-    "lighter": "#ff00e6",  # кислотный маджента
-    "gate":    "#ff3d3d",  # кислотный красный
-    # dYdX сознательно НЕ добавлен сюда — все 8 имеющихся цветов (5 выше +
-    # EXTRA_SERIES_COLORS) подобраны и проверены скриптом dataviz-скилла на
-    # различимость между собой (см. комментарий выше), добавлять девятый
-    # "на глаз" без повторного прогона валидатора — риск плохо различимой
-    # пары цветов на графике. EXCHANGE_COLORS.get(exchange, "#999999") уже
-    # даёт рабочий нейтральный fallback — им dYdX и пользуется сейчас.
+    "aster": "#00f0ff",
+    "bybit": "#faff00",
+    "lighter": "#ff00e6",
+    "gate": "#ff3d3d",
+    "dydx": "#39ff14",
+    "ourbit": "#ff9500",
+    "xt": "#6a82ff",
 }
 
-# Пул цветов для ВТОРОЙ и последующих одновременно открытых позиций на ОДНОЙ
-# и той же бирже (см. build_positions_apr_chart) — без него несколько позиций
-# на одной бирже рисовались бы одним и тем же EXCHANGE_COLORS-цветом и визуально
-# сливались бы в одну линию (реальный случай — две позиции на Lighter сразу).
-# Цвета подобраны и проверены скриптом dataviz-скилла
-# (scripts/validate_palette.js, --mode dark --surface "#0a0a0a" --pairs all)
-# на различимость: все 8 цветов (5 из EXCHANGE_COLORS + эти 3) проходят порог
-# ΔE>=15 между любой парой при обычном зрении ("Normal-vision floor" — то, что
-# действительно важно для читаемости). Не проходит только общий порог
-# "яркость для тёмной темы" (ожидаемо — это стилизованная неоновая палитра на
-# чёрном фоне, а не обычный дашборд) и CVD-пара зелёный/жёлтый из ИСХОДНЫХ
-# пяти цветов (унаследованная особенность, не новая — легенда с прямой
-# подписью "Биржа: СИМВОЛ" у каждой линии и так обязательна по правилам
-# скила для такого случая, и она уже есть).
-EXTRA_SERIES_COLORS = [
-    "#ff9500",  # неоновый оранжевый
-    "#6a82ff",  # неоновый синий
-    "#8a2be2",  # неоновый фиолетовый
-]
+EXTRA_SERIES_COLORS = ("#b86fff", "#ff75a1", "#00e698", "#ffc251")
+
+
+def _extra_series_colors():
+    yield from EXTRA_SERIES_COLORS
+    used = set(EXCHANGE_COLORS.values()) | set(EXTRA_SERIES_COLORS)
+    for index in count():
+        # Золотое сечение разносит соседние оттенки по цветовому кругу.
+        hue = (index * 0.61803398875 + 0.08) % 1
+        rgb = hsv_to_rgb(hue, (0.78, 0.94, 0.62)[index % 3], 1)
+        color = "#" + "".join(f"{round(channel * 255):02x}" for channel in rgb)
+        if color not in used:
+            used.add(color)
+            yield color
+
 
 # Оформление графика: тёмный фон + светящиеся линии.
 CHART_BG_COLOR = "#0a0a0a"
@@ -489,31 +481,16 @@ def build_positions_apr_chart(open_results: dict) -> str | None:
     earliest_ms = max(min(points[0][0] for points in series.values()), cutoff_ms)
     grid = _build_grid(earliest_ms, now_ms)
 
-    # Цвет на каждую позицию, а не на всю биржу (см. докстринг модуля и
-    # EXTRA_SERIES_COLORS) — первая по алфавиту символа позиция на бирже
-    # берёт базовый цвет биржи, вторая и далее — следующий свободный цвет
-    # из общего пула. Порядок фиксированный (отсортированные ключи), чтобы
-    # один и тот же конкретный символ при повторной отрисовке с тем же
-    # набором открытых позиций получал тот же цвет.
-    symbols_by_exchange: dict = defaultdict(list)
-    for exchange, symbol in sorted(series.keys()):
-        symbols_by_exchange[exchange].append(symbol)
     color_by_key = {}
-    extra_idx = 0
-    for exchange, symbols in symbols_by_exchange.items():
-        base_color = EXCHANGE_COLORS.get(exchange, "#999999")
-        for i, symbol in enumerate(symbols):
-            if i == 0:
-                color_by_key[(exchange, symbol)] = base_color
-            elif extra_idx < len(EXTRA_SERIES_COLORS):
-                color_by_key[(exchange, symbol)] = EXTRA_SERIES_COLORS[extra_idx]
-                extra_idx += 1
-            else:
-                # Пул дополнительных цветов исчерпан (очень много одновременных
-                # позиций на одной бирже сразу, на практике не ожидается) —
-                # лучше повторно использовать базовый цвет биржи, чем остаться
-                # без линии вовсе.
-                color_by_key[(exchange, symbol)] = base_color
+    seen_exchanges = set()
+    extra_colors = _extra_series_colors()
+    for exchange, symbol in sorted(series):
+        if exchange in EXCHANGE_COLORS and exchange not in seen_exchanges:
+            color = EXCHANGE_COLORS[exchange]
+        else:
+            color = next(extra_colors)
+        color_by_key[(exchange, symbol)] = color
+        seen_exchanges.add(exchange)
 
     # Тёмная неоновая тема: тёмный фон, кислотные линии со свечением
     # (несколько всё более тонких и ярких полупрозрачных слоёв поверх
