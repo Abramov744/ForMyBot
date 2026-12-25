@@ -32,6 +32,8 @@
                              — та же логика, что и в фоновых алертах)
   /balance                  — сводный баланс по всем биржам + Aave (см.
                              balances.py); подробная разбивка — на веб-странице /balances
+  /favorites                — до трёх лучших связок на 300 USDT по каждой
+                             избранной монете из funding-tracker
 """
 
 import calendar as calendar_mod
@@ -58,6 +60,7 @@ import apr_history
 from ourbit_daily_funding import estimate_open_funding
 from ourbit_funding_history import load_calendar_funding
 from close_spread import build_close_spread_report
+from entry_spread_alerts import ScannerConfigError, iter_favorite_entry_spread_reports
 from funding_alerts import build_predicted_rates_report
 from funding_chart import (
     build_positions_apr_chart,
@@ -85,6 +88,7 @@ BUTTON_POSITIONS = "📈 Открытые позиции"
 BUTTON_RATES = "🔮 Ставка финансирования"
 BUTTON_BALANCE = "💰 Баланс"
 BUTTON_CLOSE = "🚪 Закрытие позиций"
+BUTTON_FAVORITES = "⭐ Проверить избранное"
 
 MONTH_NAMES_RU = {
     1: "Январь", 2: "Февраль", 3: "Март", 4: "Апрель",
@@ -109,6 +113,7 @@ def build_main_menu_keyboard() -> dict:
             [{"text": BUTTON_RATES}],
             [{"text": BUTTON_BALANCE}],
             [{"text": BUTTON_CLOSE}],
+            [{"text": BUTTON_FAVORITES}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -604,6 +609,21 @@ def send_balances_report(secrets: dict, chat_id: str) -> None:
             print(f"Не удалось даже отправить сообщение об ошибке: {e2}")
 
 
+def send_favorite_entry_spreads_report(secrets: dict, chat_id: str) -> None:
+    token = secrets["telegram_token"]
+    send_message(token, chat_id, "⏳ Проверяю избранное funding-tracker: покупка спота на 300 USDT и шорт на то же количество монет. Результаты по мере проверки.")
+    try:
+        for report in iter_favorite_entry_spread_reports():
+            send_message(token, chat_id, report)
+    except ScannerConfigError as error:
+        send_message(token, chat_id, f"❌ {error}")
+    except Exception as error:
+        # Не выводим текст HTTP-исключения: в запросах используются данные
+        # входа в аккаунт владельца сканера.
+        print(f"[entry_spread] Ошибка ручной проверки ({type(error).__name__})", flush=True)
+        send_message(token, chat_id, "❌ Не удалось прочитать избранное сканера. Проверьте подключение и вход в аккаунт владельца.")
+
+
 # ── Обработка входящих сообщений и нажатий на кнопки ──────────────────────────
 
 def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
@@ -619,7 +639,7 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
         send_message(
             token, chat_id,
             "Готов присылать отчёты по funding fee.\n"
-            "Кнопки внизу — под рукой, либо команды /report, /calendar, /positions, /rates, /balance, /close текстом.",
+            "Кнопки внизу — под рукой, либо команды /report, /calendar, /positions, /rates, /balance, /close, /favorites текстом.",
             reply_markup=build_main_menu_keyboard(),
         )
         return
@@ -636,6 +656,10 @@ def handle_message(secrets: dict, message: dict, allowed_chat_ids: set) -> None:
         text = "/rates"
     elif text == BUTTON_BALANCE:
         text = "/balance"
+
+    if text in (BUTTON_FAVORITES, "Проверить избранное") or re.fullmatch(r"/favorites(?:@\w+)?", text, re.IGNORECASE):
+        send_favorite_entry_spreads_report(secrets, chat_id)
+        return
 
     if text in (BUTTON_CLOSE, "Закрытие позиций") or re.fullmatch(r"/close(?:@\w+)?", text, re.IGNORECASE):
         send_message(token, chat_id, "Проверяю стаканы открытых позиций…")
