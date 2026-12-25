@@ -75,7 +75,7 @@ def _coin_spreads(session, scanner_url, coin):
 
 
 def _best_entry_pairs(pairs):
-    """До трёх лучших рынков по денежному спреду, без порога алерта."""
+    """До трёх лучших связок бирж по денежному спреду, без порога алерта."""
     valid = []
     for pair in pairs:
         if not isinstance(pair, dict):
@@ -88,10 +88,23 @@ def _best_entry_pairs(pairs):
                    for key in ("spotExchange", "quote", "futuresExchange", "futuresSymbol")):
             continue
         valid.append(pair)
-    return sorted(valid, key=lambda pair: (
+    ranked = sorted(valid, key=lambda pair: (
         -pair["spreadUsdt"], pair["spotExchange"], pair["quote"],
         pair["futuresExchange"], pair["futuresSymbol"],
-    ))[:3]
+    ))
+    # В коротком отчёте котировка и контракт не видны. Как и в алерте,
+    # оставляем максимальный спред для каждой отображаемой пары бирж.
+    best = []
+    seen = set()
+    for pair in ranked:
+        exchanges = (pair["spotExchange"], pair.get("futuresLabel") or pair["futuresExchange"])
+        if exchanges in seen:
+            continue
+        seen.add(exchanges)
+        best.append(pair)
+        if len(best) == 3:
+            break
+    return best
 
 
 def iter_favorite_entry_spread_reports():
@@ -103,9 +116,9 @@ def iter_favorite_entry_spread_reports():
             yield "В избранном вкладки funding пока нет монет."
             return
         # Последовательно, чтобы не умножать параллельные запросы стаканов
-        # внутри сканера. Отдаём результат сразу после проверки каждой монеты.
+        # внутри сканера. Блоки монет затем объединяются в один отчёт.
         for coin in coins:
-            header = f"⭐ {coin} · спред входа на {_SIZE_USDT} USDT (до комиссий)"
+            header = f"⭐ {coin}"
             try:
                 pairs = _best_entry_pairs(_coin_spreads(session, scanner_url, coin))
             except Exception as error:
@@ -116,11 +129,10 @@ def iter_favorite_entry_spread_reports():
                 yield f"{header}\nНет доступных связок с полным исполнением по стаканам."
                 continue
             lines = [header]
-            for index, pair in enumerate(pairs, 1):
+            for pair in pairs:
                 future = pair.get("futuresLabel") or pair["futuresExchange"]
                 lines.append(
-                    f"{index}. {pair['spotExchange']} ({coin}/{pair['quote']}) → "
-                    f"{future} ({pair['futuresSymbol']}): {pair['spreadUsdt']:+.2f} USDT"
+                    f"{pair['spotExchange']} → {future}: {pair['spreadUsdt']:+.2f} USDT"
                 )
             yield "\n".join(lines)
 

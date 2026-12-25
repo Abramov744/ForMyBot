@@ -55,9 +55,19 @@ class FavoritesCheckTests(unittest.TestCase):
         self.assertEqual([row["spotExchange"] for row in best], ["best", "second", "third"])
         self.assertEqual(spreads._best_entry_pairs([rows[0]])[0]["spreadUsdt"], -2)
 
-    def test_distinct_markets_and_deterministic_ties(self):
-        rows = [pair("bybit", 2, quote="USDT"), pair("bybit", 2, quote="USDC")]
-        self.assertEqual([row["quote"] for row in spreads._best_entry_pairs(rows)], ["USDC", "USDT"])
+    def test_repeated_exchange_routes_keep_best_and_deterministic_ties(self):
+        rows = [
+            pair("bybit", 5, quote="USDT"),
+            pair("bybit", 6, quote="USDC"),
+            pair("bybit", 6, quote="USD"),
+            pair("ourbit", 3),
+            pair("kucoin", 2),
+            pair("gate", 1),
+        ]
+        best = spreads._best_entry_pairs(rows)
+        self.assertEqual([row["spotExchange"] for row in best], ["bybit", "ourbit", "kucoin"])
+        self.assertEqual(best[0]["quote"], "USD")
+        self.assertEqual(best[0]["spreadUsdt"], 6)
 
     def test_manual_check_fetches_current_favorites_and_continues_after_error(self):
         self.session.get.side_effect = [
@@ -76,9 +86,9 @@ class FavoritesCheckTests(unittest.TestCase):
         self.assertEqual(len(reports), 3)
         self.assertIn("AAA", reports[0])
         self.assertEqual(reports[0].splitlines()[1:], [
-            "1. kucoin (AAA/USDC) → ASTER (AAAUSDT): +1.30 USDT",
-            "2. bybit (AAA/USDT) → GATE (AAA_USDT): +0.20 USDT",
-            "3. ourbit (AAA/USDT) → GATE (AAA_USDT): -0.50 USDT",
+            "kucoin → ASTER: +1.30 USDT",
+            "bybit → GATE: +0.20 USDT",
+            "ourbit → GATE: -0.50 USDT",
         ])
         self.assertIn("BBB", reports[1])
         self.assertIn("Не удалось", reports[1])
@@ -150,13 +160,28 @@ class TelegramFavoritesTests(unittest.TestCase):
             bot_poll.handle_message(secrets, {"chat": {"id": 2}, "text": "/favorites"}, {"1"})
             self.assertEqual(send_report.call_count, 4)
 
-    def test_reports_only_sent_to_requesting_chat(self):
-        with patch.object(bot_poll, "iter_favorite_entry_spread_reports", return_value=iter(["AAA", "BBB"])), \
+    def test_one_report_only_sent_to_requesting_chat(self):
+        with patch.object(bot_poll, "iter_favorite_entry_spread_reports", return_value=iter(["⭐ AAA\nourbit → Aster: +3.33 USDT", "⭐ BBB\ngate → Bybit: -0.10 USDT"])), \
                 patch.object(bot_poll, "send_message") as send:
             bot_poll.send_favorite_entry_spreads_report({"telegram_token": "fake-token"}, "1")
-        self.assertEqual(send.call_count, 3)
-        self.assertTrue(all(c.args[:2] == ("fake-token", "1") for c in send.call_args_list))
-        self.assertEqual([c.args[2] for c in send.call_args_list[1:]], ["AAA", "BBB"])
+        send.assert_called_once_with(
+            "fake-token", "1",
+            "Спред входа на 300 USDT (до комиссий)\n\n"
+            "⭐ AAA\nourbit → Aster: +3.33 USDT\n\n⭐ BBB\ngate → Bybit: -0.10 USDT",
+        )
+
+    def test_long_report_sent_as_one_document_without_losing_coins(self):
+        blocks = [f"⭐ COIN{i}\nourbit → Aster: +3.33 USDT" for i in range(150)]
+        with patch.object(bot_poll, "iter_favorite_entry_spread_reports", return_value=iter(blocks)), \
+                patch.object(bot_poll, "send_message") as send, \
+                patch.object(bot_poll.requests, "post") as post:
+            bot_poll.send_favorite_entry_spreads_report({"telegram_token": "fake-token"}, "1")
+        send.assert_not_called()
+        post.assert_called_once()
+        self.assertTrue(post.call_args.args[0].endswith("/sendDocument"))
+        self.assertEqual(post.call_args.kwargs["data"]["chat_id"], "1")
+        report = post.call_args.kwargs["files"]["document"][1].decode("utf-8")
+        self.assertEqual(report.split("\n\n")[1:], blocks)
 
 
 if __name__ == "__main__":

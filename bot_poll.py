@@ -611,10 +611,20 @@ def send_balances_report(secrets: dict, chat_id: str) -> None:
 
 def send_favorite_entry_spreads_report(secrets: dict, chat_id: str) -> None:
     token = secrets["telegram_token"]
-    send_message(token, chat_id, "⏳ Проверяю избранное funding-tracker: покупка спота на 300 USDT и шорт на то же количество монет. Результаты по мере проверки.")
     try:
-        for report in iter_favorite_entry_spread_reports():
+        header = "Спред входа на 300 USDT (до комиссий)"
+        report = "\n\n".join([header, *iter_favorite_entry_spread_reports()])
+        if len(report.encode("utf-16-le")) // 2 <= 4096:
             send_message(token, chat_id, report)
+        else:
+            # Не разбиваем отчёт и не теряем монеты из-за лимита Telegram.
+            response = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": chat_id, "caption": header},
+                files={"document": ("favorites-spreads.txt", report.encode("utf-8"), "text/plain")},
+                timeout=30,
+            )
+            response.raise_for_status()
     except ScannerConfigError as error:
         send_message(token, chat_id, f"❌ {error}")
     except Exception as error:
