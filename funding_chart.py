@@ -81,6 +81,8 @@ from collections import defaultdict
 from colorsys import hsv_to_rgb
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from math import isfinite
+from statistics import fmean
 
 import requests
 
@@ -711,15 +713,21 @@ def build_period_profit_cumulative_chart(daily_totals: dict) -> str | None:
 
 
 def build_apr_history_chart(history: list[dict]) -> str | None:
-    """Строит историю зафиксированного ежедневного APR из Google Sheets."""
-    if not history:
+    """Строит ежедневный APR и его среднее за все доступные даты."""
+    ordered = sorted(
+        (item for item in history if isfinite(float(item["apr_percent"]))),
+        key=lambda item: item["date_msk"],
+    )
+    if not ordered:
         return None
-    ordered = sorted(history, key=lambda item: item["date_msk"])
     xs = [
         datetime(item["date_msk"].year, item["date_msk"].month, item["date_msk"].day)
         for item in ordered
     ]
     values = [float(item["apr_percent"]) for item in ordered]
+    # Каждый сохранённый день имеет одинаковый вес; пропущенные дни
+    # не считаем нулевыми, поскольку для них нет снимка доходности.
+    average_apr = fmean(values)
 
     fig, ax = plt.subplots(figsize=(11, 5), dpi=150)
     fig.patch.set_facecolor(CHART_BG_COLOR)
@@ -731,22 +739,28 @@ def build_apr_history_chart(history: list[dict]) -> str | None:
         xs, values, color=color, linewidth=1.7, marker="o", markersize=4,
         path_effects=[pe.Stroke(linewidth=2.4, foreground=color, alpha=0.5), pe.Normal()],
     )
-    ax.set_title("История APR по дням", color=CHART_FG_COLOR)
+    average_color = "#ffc251"
+    fig.suptitle("История APR по дням", color=CHART_FG_COLOR, fontsize=14)
+    ax.set_title(f"Средний APR за всё время: {average_apr:+.2f}%", color=average_color, fontsize=12, pad=10)
     ax.set_xlabel("Дата (МСК)", color=CHART_FG_COLOR)
     ax.set_ylabel("APR, % годовых", color=CHART_FG_COLOR)
     ax.axhline(0, color="#666666", linewidth=0.8, linestyle="--")
+    ax.axhline(average_apr, color=average_color, linewidth=1.5, linestyle="--", label="Средний APR")
     ax.grid(True, color=CHART_GRID_COLOR, alpha=0.5)
     ax.tick_params(colors=CHART_FG_COLOR)
     for spine in ax.spines.values():
         spine.set_color(CHART_GRID_COLOR)
-    if len(xs) <= 31:
-        interval = max(1, len(xs) // 15 or 1)
+    span_days = (xs[-1] - xs[0]).days
+    if span_days == 0:
+        ax.set_xlim(xs[0] - timedelta(hours=12), xs[0] + timedelta(hours=12))
+    if span_days <= 31:
+        interval = max(1, (span_days + 1) // 15)
         ax.xaxis.set_major_locator(mdates.DayLocator(interval=interval))
     else:
         ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=15))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m"))
     fig.autofmt_xdate(rotation=45)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
 
     path = f"/tmp/apr_history_{int(time.time())}.png"
     fig.savefig(path, facecolor=CHART_BG_COLOR)
