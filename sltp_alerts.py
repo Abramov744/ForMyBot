@@ -46,7 +46,7 @@ check_closed_positions ниже). Раньше эти два случая не �
     в каждом исполнении ("StopLoss"/"TakeProfit"/"PartialStopLoss"/
     "PartialTakeProfit") — прямой, официально задокументированный сигнал,
     ничего вычислять/угадывать не нужно.
-  - Aster — надёжно: GET /fapi/v1/allOrders (Binance-совместимый API)
+  - Aster — надёжно: GET /fapi/v3/allOrders (Binance-совместимый API)
     отдаёт origType ("STOP_MARKET"/"STOP"/"TAKE_PROFIT_MARKET"/
     "TAKE_PROFIT") для исполненного ордера — тоже прямой сигнал.
   - dYdX — надёжно: GET /v4/orders?status=FILLED отдаёт поле type
@@ -85,6 +85,7 @@ check_closed_positions ниже). Раньше эти два случая не �
     причины, не трогая сам факт алерта — он уже работает для всех подключённых бирж.
 """
 
+import math
 import os
 import time
 import urllib.parse
@@ -96,12 +97,12 @@ from funding_report import (
     _get_proxies, _bybit_sign, _aster_sign, _gate_sign,
     _get_gate_proxies, _get_dydx_proxies, DYDX_INDEXER_BASE_URL,
     LIGHTER_BASE_URL, fetch_lighter_markets, _cached_raw_positions, _lighter_positions_raw,
-    _htx_signed_get,
+    _htx_signed_get, fetch_aster_open_symbols,
     load_secrets, send_telegram_broadcast,
 )
 from funding_alerts import get_open_positions, EXCHANGE_LABELS
 from entry_price import _base_asset, _search_spot_exit
-from sheets_sync import record_position_close
+from sheets_sync import record_position_close, recover_aster_close_prices
 
 SLTP_CHECK_INTERVAL_MINUTES = float(os.environ.get("SLTP_CHECK_INTERVAL_MINUTES", "2"))
 
@@ -169,31 +170,48 @@ def _bybit_close_reason(secrets: dict, symbol: str) -> tuple | None:
     return None
 
 
-# ── Aster: /fapi/v1/allOrders, поле origType ──────────────────────────────────
+# ── Aster: /fapi/v3/allOrders, поле origType ──────────────────────────────────
+
+def _aster_history(secrets: dict, endpoint: str, symbol: str,
+                   start_ms: int, end_ms: int, limit: int) -> list:
+    """История собственного аккаунта через V3 с EIP-712, как positionRisk/income."""
+    params = {
+        "symbol": symbol, "startTime": str(start_ms), "endTime": str(end_ms),
+        "limit": str(limit), "nonce": str(int(time.time() * 1_000_000)),
+        "user": secrets["user"], "signer": secrets["signer"],
+    }
+    query = urllib.parse.urlencode(params)
+    sig = _aster_sign(query, secrets["signer_private_key"])
+    # requests включает подписанный URL в исключение HTTPError. Не печатаем
+    # его вместе с адресами и подписью в логах.
+    try:
+        resp = requests.get(
+            f"https://fapi.asterdex.com/fapi/v3/{endpoint}?{query}&signature={sig}",
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        status = exc.response.status_code if exc.response is not None else "нет ответа"
+        raise RuntimeError(f"Aster v3/{endpoint}: HTTP {status}") from None
+    if not isinstance(data, list):
+        code = data.get("code") if isinstance(data, dict) else None
+        raise RuntimeError(f"Aster v3/{endpoint}: неожиданный ответ (code={code if isinstance(code, int) else 'unknown'})")
+    return data
+
+
+def _aster_is_short_close(item: dict) -> bool:
+    # BUY закрывает шорт; BUY для LONG в hedge mode — открытие лонга.
+    return item.get("side") == "BUY" and item.get("positionSide") in ("SHORT", "BOTH")
+
 
 def _aster_close_reason(secrets: dict, symbol: str) -> tuple | None:
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - int(SLTP_LOOKBACK_MINUTES * 60 * 1000)
-    nonce = int(time.time() * 1_000_000)
-    params = {
-        "symbol": symbol, "startTime": str(start_ms), "endTime": str(now_ms), "limit": "50",
-        "timestamp": str(now_ms), "nonce": str(nonce),
-        "user": secrets["user"], "signer": secrets["signer"],
-    }
-    param_str = urllib.parse.urlencode(params)
-    sig = _aster_sign(param_str, secrets["signer_private_key"])
-    resp = requests.get(
-        f"https://fapi.asterdex.com/fapi/v1/allOrders?{param_str}&signature={sig}",
-        timeout=15,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if isinstance(data, dict):
-        raise RuntimeError(f"Aster allOrders error: {data}")
-
-    # От новых к старым по времени обновления ордера — берём первое совпадение.
+    data = _aster_history(secrets, "allOrders", symbol, start_ms, now_ms, 50)
+    # Только последний исполненный ордер закрытия, не более ранний SL/TP.
     for order in sorted(data, key=lambda o: -int(o.get("updateTime", 0))):
-        if order.get("status") != "FILLED":
+        if order.get("status") != "FILLED" or not _aster_is_short_close(order):
             continue
         orig_type = order.get("origType") or order.get("type") or ""
         price = float(order["avgPrice"]) if order.get("avgPrice") else None
@@ -201,6 +219,7 @@ def _aster_close_reason(secrets: dict, symbol: str) -> tuple | None:
             return ("SL", price)
         if orig_type in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
             return ("TP", price)
+        return None
     return None
 
 
@@ -332,8 +351,8 @@ def _vwap(qty_price_pairs) -> float | None:
 # продажи) фильтруется, только там, где для этого есть НАДЁЖНОЕ явное поле:
 #   - Bybit — поле side ("Buy"/"Sell") прямо в каждой записи execution/list,
 #     задокументировано официально.
-#   - Aster — поле side ("BUY"/"SELL") в каждом ордере, тот же
-#     Binance-совместимый формат, что и остальные поля этого эндпоинта.
+#   - Aster — side и positionSide в /fapi/v3/userTrades; считаем только
+#     BUY для SHORT/BOTH, по цене и объёму каждого исполнения.
 #   - Gate — НЕ фильтруется: у Gate сторона сделки — числовой код 1-4
 #     (открытие/закрытие лонга/шорта), однозначного маппинга кодов 2/4 в
 #     официальной документации не нашлось; у Gate в ответе my_trades нет
@@ -376,30 +395,58 @@ def _bybit_close_price(secrets: dict, symbol: str) -> float | None:
     return _vwap([(float(i["execQty"]), float(i["execPrice"])) for i in closes])
 
 
-def _aster_close_price(secrets: dict, symbol: str) -> float | None:
-    now_ms = int(time.time() * 1000)
-    start_ms = now_ms - int(CLOSE_PRICE_LOOKBACK_MINUTES * 60 * 1000)
-    nonce = int(time.time() * 1_000_000)
-    params = {
-        "symbol": symbol, "startTime": str(start_ms), "endTime": str(now_ms), "limit": "500",
-        "timestamp": str(now_ms), "nonce": str(nonce),
-        "user": secrets["user"], "signer": secrets["signer"],
-    }
-    param_str = urllib.parse.urlencode(params)
-    sig = _aster_sign(param_str, secrets["signer_private_key"])
-    resp = requests.get(
-        f"https://fapi.asterdex.com/fapi/v1/allOrders?{param_str}&signature={sig}",
-        timeout=15,
+def _aster_close_price(secrets: dict, symbol: str, *, start_ms: int | None = None,
+                       end_ms: int | None = None, latest_after_ms: int | None = None) -> float | None:
+    """VWAP по фактическим исполнениям V3: в том числе частично исполненным ордерам."""
+    if end_ms is None:
+        end_ms = int(time.time() * 1000)
+    if start_ms is None:
+        start_ms = end_ms - int(CLOSE_PRICE_LOOKBACK_MINUTES * 60 * 1000)
+    if start_ms > end_ms:
+        return None
+    limit = 1000
+    data = _aster_history(secrets, "userTrades", symbol, start_ms, end_ms, limit)
+    if len(data) >= limit:
+        # Нельзя молча усреднять усечённый список исполнений.
+        raise RuntimeError("Aster v3/userTrades: лимит истории исчерпан")
+    pairs = []
+    latest = 0
+    seen = set()
+    for trade in data:
+        if trade.get("symbol") != symbol or not _aster_is_short_close(trade):
+            continue
+        traded_ms = int(trade["time"])
+        if not start_ms <= traded_ms <= end_ms or trade["id"] in seen:
+            continue
+        qty, price = float(trade["qty"]), float(trade["price"])
+        if not (math.isfinite(qty) and math.isfinite(price) and qty > 0 and price > 0):
+            raise RuntimeError("Aster v3/userTrades: некорректное исполнение")
+        seen.add(trade["id"])
+        pairs.append((qty, price))
+        latest = max(latest, traded_ms)
+    if latest_after_ms is not None and latest < latest_after_ms:
+        return None
+    return _vwap(pairs)
+
+
+def _retry_aster_close_prices(secrets: dict) -> None:
+    """Повторяем пропущенную запись после сбоя, включая перезапуск бота."""
+    if not (os.environ.get("GOOGLE_SHEET_ID") and os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")):
+        return
+    open_symbols = fetch_aster_open_symbols(
+        secrets["user"], secrets["signer"], secrets["signer_private_key"],
     )
-    resp.raise_for_status()
-    data = resp.json()
-    if isinstance(data, dict):
-        raise RuntimeError(f"Aster allOrders error: {data}")
-    closes = [
-        o for o in data
-        if o.get("status") == "FILLED" and o.get("side") == "BUY" and o.get("avgPrice") and o.get("executedQty")
-    ]
-    return _vwap([(float(o["executedQty"]), float(o["avgPrice"])) for o in closes])
+
+    def price_at_close(symbol, start_ms, end_ms):
+        return _aster_close_price(
+            secrets, symbol, start_ms=start_ms, end_ms=end_ms,
+            latest_after_ms=end_ms - int(SLTP_LOOKBACK_MINUTES * 60 * 1000),
+        )
+
+    recover_aster_close_prices(
+        open_symbols, price_at_close, now_ms=int(time.time() * 1000),
+        lookback_minutes=CLOSE_PRICE_LOOKBACK_MINUTES,
+    )
 
 
 def _gate_close_price(secrets: dict, symbol: str, settle: str = "usdt") -> float | None:
@@ -804,6 +851,7 @@ def sltp_alert_loop(secrets: dict | None = None) -> None:
 
     prev_lighter_sides: dict[str, str] = {}
     first_run = True
+    next_aster_retry = 0.0
     while True:
         try:
             if first_run:
@@ -821,6 +869,15 @@ def sltp_alert_loop(secrets: dict | None = None) -> None:
                 prev_open = check_closed_positions(secrets, prev_open, prev_lighter_sides)
         except Exception as e:
             print(f"[sltp] Ошибка цикла проверки: {e}", flush=True)
+        # Отдельная попытка раз в 10 минут: ошибки запроса истории не должны
+        # навсегда оставлять AE пустой после того, как F перевела строку в done.
+        if time.monotonic() >= next_aster_retry:
+            next_aster_retry = time.monotonic() + 600
+            try:
+                _retry_aster_close_prices(secrets)
+            except Exception:
+                # В том числе исключения подписанного positionRisk: не выводим URL.
+                print("[sltp/aster] Не удалось проверить пропущенные цены закрытия; повторим.", flush=True)
         time.sleep(interval_s)
 
 

@@ -94,6 +94,8 @@ import os
 import re
 import time
 from collections import defaultdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import gspread
 from gspread.utils import ValueRenderOption
@@ -589,6 +591,78 @@ def record_position_close(
     if any_ok:
         print(f"[sheets_sync] Записаны данные закрытия в строку {row_number} для {exchange}/{symbol}.", flush=True)
     return any_ok
+
+
+def recover_aster_close_prices(open_symbols, fetch_price, *, now_ms: int,
+                               lookback_minutes: float) -> None:
+    """Заполнить только пустую AE у недавно закрытого шорта Aster.
+
+    F — сохранённый снимок времени закрытия, а не время повторной попытки.
+    Не трогаем F/AD, активные, старые, неоднозначные строки и введённые цены.
+    """
+    ws = _with_sheets_retry(_open_worksheet)
+    metadata = _with_sheets_retry(ws.spreadsheet.fetch_sheet_metadata,
+                                  params={"fields": "properties(timeZone)"})
+    sheet_tz = ZoneInfo(metadata["properties"]["timeZone"])
+    epoch = datetime(1899, 12, 30)
+
+    def serial_ms(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return int((epoch + timedelta(days=value)).replace(tzinfo=sheet_tz).timestamp() * 1000)
+
+    def parse(row):
+        # Диапазон B:AE: B=0, C=1, D=2, F=4, O=13, AE=29.
+        fields = list(row) + [None] * max(0, 30 - len(row))
+        return (_extract_coin_base(str(fields[0] or "")),
+                str(fields[1] or "").strip().lower(),
+                serial_ms(fields[2]), serial_ms(fields[4]),
+                str(fields[13] or "").strip().lower(), fields[29])
+
+    rows = _with_sheets_retry(ws.get, f"B{_FIRST_DATA_ROW}:AE",
+                              value_render_option=ValueRenderOption.unformatted)
+    aster_rows = [(i, parsed) for i, row in enumerate(rows, _FIRST_DATA_ROW)
+                  if (parsed := parse(row))[0] and parsed[4] == "aster"]
+    for row_number, snapshot in aster_rows:
+        coin, status, opened_ms, closed_ms, _, existing = snapshot
+        symbol = f"{coin}USDT"
+        if (status != "done" or existing not in (None, "") or symbol in open_symbols
+                or opened_ms is None or closed_ms is None or opened_ms >= closed_ms
+                or not now_ms - 86_400_000 <= closed_ms <= now_ms):
+            continue
+        start_ms = max(opened_ms, closed_ms - int(lookback_minutes * 60 * 1000))
+        # У другого шорта на этой монете не должно быть пересечения с
+        # окном поиска: иначе сделки нельзя уверенно отнести к этой строке.
+        if any(other_num != row_number and other[0] == coin
+               and (other[2] is None or other[2] <= closed_ms)
+               and (other[3] is None or other[3] >= start_ms)
+               for other_num, other in aster_rows):
+            print(f"[sheets_sync] Восстановление AE{row_number} для aster/{symbol}: неоднозначное окно.", flush=True)
+            continue
+        try:
+            price = fetch_price(symbol, start_ms, closed_ms)
+            if price is None or not math.isfinite(price) or price <= 0:
+                print(f"[sheets_sync] Восстановление AE{row_number} для aster/{symbol}: нет достоверной цены.", flush=True)
+                continue
+            # Строка могла измениться после запросов к бирже. Сверяем
+            # исходные поля и проверяем даже формулу, возвращающую пустоту.
+            current = _with_sheets_retry(ws.get, f"B{row_number}:AE{row_number}",
+                                         value_render_option=ValueRenderOption.unformatted)
+            cell = f"AE{row_number}"
+            if not current or parse(current[0]) != snapshot:
+                continue
+            if _with_sheets_retry(ws.acell, cell, value_render_option="FORMULA").value not in (None, ""):
+                continue
+            value = round(price, 8)
+            _with_sheets_retry(ws.batch_update, [{"range": cell, "values": [[value]]}])
+            written = _with_sheets_retry(ws.acell, cell, value_render_option="UNFORMATTED_VALUE").value
+            if written != value:
+                print(f"[sheets_sync] Восстановление {cell} для aster/{symbol}: проверка записи не прошла.", flush=True)
+                continue
+            print(f"[sheets_sync] Восстановлена цена закрытия фьючерса aster/{symbol}: {cell}={value}.", flush=True)
+        except Exception as exc:
+            # Тип исключения достаточно информативен, не выводим подписанный URL.
+            print(f"[sheets_sync] Восстановление AE{row_number} для aster/{symbol} не удалось ({type(exc).__name__}).", flush=True)
 
 
 SHEET_SYNC_INTERVAL_MINUTES = float(os.environ.get("SHEET_SYNC_INTERVAL_MINUTES", "60"))
