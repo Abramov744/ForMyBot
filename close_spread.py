@@ -196,14 +196,14 @@ def build_close_spread_report(secrets, *, min_spread=None):
                     continue
                 positions_to_price.append((exchange, coin, positions[0]["symbol"], rows[0]))
 
-        # Для OurBit открытый шорт определяется по статусу строки, поэтому
-        # показываем оценку в ручном отчёте без фоновой рассылки.
+        # Для OurBit открытый шорт определяется по статусу строки.
+        # Используем тот же расчёт в ручном отчёте и в фоновых алертах;
+        # в обоих случаях источник позиции явно указан в сообщении.
         for (exchange, coin), rows in pairs.items():
             if exchange != "ourbit":
                 continue
             matched.add((exchange, coin))
-            if min_spread is None:
-                positions_to_price.extend((exchange, coin, f"{coin}_USDT", row) for row in rows)
+            positions_to_price.extend((exchange, coin, f"{coin}_USDT", row) for row in rows)
 
         for exchange, coin, symbol, (number, spot, qty_cell, *_) in positions_to_price:
             label = f"{coin} · {spot or '?'} / {exchange} · строка {number}"
